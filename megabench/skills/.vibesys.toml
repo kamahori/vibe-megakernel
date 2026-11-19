@@ -32,3 +32,8 @@ domains = ["kernel-writing"]
 path = "cdna-matrix-core-design"
 backends = ["rocm"]
 domains = ["kernel-writing"]
+
+[[rule]]
+path = "blackwell-hardware-features"
+backends = ["cuda"]
+domains = ["kernel-writing"]
