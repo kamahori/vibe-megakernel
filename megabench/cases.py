@@ -54,6 +54,9 @@ class Case:
     # Capture-safe baseline variants (megabench.baselines) that every timed
     # evaluation of this case runs; the fastest one counts toward the score.
     baselines: tuple[str, ...] = ()
+    # Builder options for those baselines, as (name, value) pairs (the MoE step
+    # takes ``experts`` and ``pdl``); empty means the builder's defaults.
+    baseline_options: tuple[tuple[str, object], ...] = ()
 
     def __post_init__(self) -> None:
         if not self.id or not self.family or not self.model or not self.phase:
@@ -70,6 +73,8 @@ class Case:
             raise ValueError(f"invalid gate in {self.id}")
         object.__setattr__(self, "contexts", tuple(self.contexts))
         object.__setattr__(self, "baselines", tuple(self.baselines))
+        object.__setattr__(self, "baseline_options",
+                           tuple((str(k), v) for k, v in dict(self.baseline_options).items()))
         if not set(self.baselines) <= set(BASELINE_VARIANTS):
             raise ValueError(f"unknown baseline variant in {self.id}")
         if self.contexts:
@@ -94,13 +99,16 @@ class Case:
         # the contracts recorded by earlier results.
         values = asdict(self)
         for name, default in (("checkpoint", ""), ("gate", "band"),
-                              ("contexts", ()), ("regimes", ()), ("baselines", ())):
+                              ("contexts", ()), ("regimes", ()), ("baselines", ()),
+                              ("baseline_options", ())):
             if values[name] == default:
                 del values[name]
         if "contexts" in values:
             values["contexts"] = list(values["contexts"])
         if "baselines" in values:
             values["baselines"] = list(values["baselines"])
+        if "baseline_options" in values:
+            values["baseline_options"] = dict(values["baseline_options"])
         if "regimes" in values:
             values["regimes"] = [
                 {k: list(v) if k == "contexts" else v for k, v in r.items()}
@@ -182,6 +190,9 @@ CASES: tuple[Case, ...] = (
                     "hidden": 1024, "q_heads": 16, "kv_heads": 8,
                     "head_dim": 128, "intermediate": 3072, "vocab": 151936},
          "dense_llm", "p0", ready=True, atol=0.002, rtol=0.002,
+         # Strong library baseline (FlashInfer batch decode at batch > 1, cuBLAS/Inductor
+         # GEMMs, torch.compile + CUDA graph, PDL), timed with every evaluation.
+         baselines=("torch_compile_graph",), baseline_options=(("pdl", True),),
          note="Full 28-layer synthetic-weight decode; checkpoint tier pending."),
     Case("moe-step-qwen3-30b-a3b-b1-s128", "moe_step",
          "Qwen/Qwen3-30B-A3B", "decode",
@@ -189,6 +200,10 @@ CASES: tuple[Case, ...] = (
           "q_heads": 32, "kv_heads": 4, "head_dim": 128,
           "experts": 128, "topk": 8, "intermediate": 768, "vocab": 151936},
          "routed_moe", "p0", ready=True, atol=0.003, rtol=0.003,
+         # Strong library baseline (FlashInfer attention, fused CUTLASS MoE,
+         # torch.compile + CUDA graph, PDL), timed with every evaluation.
+         baselines=("torch_compile_graph",),
+         baseline_options=(("experts", "cutlass"), ("pdl", True)),
          note="Full 48-layer synthetic-BF16 MoE decode; checkpoint tier pending."),
     Case("quant-step-gemma3-4b-w8-b1-s128", "quant_step",
          "google/gemma-3-4b-it", "decode",

@@ -231,6 +231,12 @@ Warm timing records synchronized host and CUDA-event latency for the candidate
 and eager reference. Where capture succeeds, it also times a CUDA Graph
 reference on the same static input. The provisional speedup divides the
 faster available baseline by candidate median CUDA-event time.
+A case may also list library baselines (`Case.baselines`, built by
+`megabench/baselines.py` with `Case.baseline_options`); every timed evaluation
+times them on the same inputs and the fastest counts. The MoE and Dense step
+cases use `torch_compile_graph` (FlashInfer attention, fused CUTLASS experts for
+MoE, Inductor/cuBLAS GEMMs, CUDA graph, PDL), which needs FlashInfer in the
+benchmark environment (measured with `flashinfer-python==0.7.4`).
 
 The PyTorch profiler counts observed GPU kernel executions in one steady-state
 `run`. A count outside the case launch budget yields `non_megakernel` even if

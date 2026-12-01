@@ -67,9 +67,11 @@ def _rope_row(cfg, context: int, device) -> tuple[torch.Tensor, torch.Tensor]:
     return cos[context].contiguous(), sin[context].contiguous()
 
 
-def _dense(case: Case, device) -> Step:
-    from .tasks.dense import _qwen3_config
+def _dense(case: Case, device, pdl: bool = False) -> Step:
+    from .tasks.dense import _batched, _qwen3_config
 
+    if _batched(case):
+        return _dense_batched(case, device, pdl)
     cfg = _qwen3_config(case)
     p = case.params
     qh, kvh, d = p["q_heads"], p["kv_heads"], p["head_dim"]
@@ -89,6 +91,86 @@ def _dense(case: Case, device) -> Step:
         logits = (t["embed"] @ _rms(x, t["fnorm"], cfg.eps)).float()
         return {"logits": logits, "next_token": logits.argmax().to(torch.int64),
                 "k_write": torch.stack(k_writes), "v_write": torch.stack(v_writes)}
+
+    return step
+
+
+def _dense_batched(case: Case, device, pdl: bool = False) -> Step:
+    """Qwen3 dense decode for a ragged batch: FlashInfer batch decode attention
+    (planned once from the case's KV lengths, one page per sequence) with the new
+    token's own key merged by LSE, and cuBLAS GEMMs for the projections and MLP
+    (torch.compile fuses the norms, RoPE and residuals around them). Same math
+    order as ``references.qwen3.batched_step``."""
+    from .tasks.dense import _qwen3_config
+    from .tasks.references.qwen3 import rope_tables
+
+    cfg = _qwen3_config(case)
+    p = case.params
+    qh, kvh, d, layers = p["q_heads"], p["kv_heads"], p["head_dim"], p["layers"]
+    context = p["context"]
+    lengths = case.contexts or (context,) * p["batch"]
+    rows = len(lengths)
+    cos_table, sin_table = rope_tables(cfg, device)
+    lens = torch.tensor(lengths, device=device)
+    cos = cos_table[lens][:, None].to(torch.bfloat16)
+    sin = sin_table[lens][:, None].to(torch.bfloat16)
+    scale = d ** -0.5
+    import flashinfer
+
+    shape = (rows, context, kvh, d)
+    wrapper = flashinfer.BatchDecodeWithPagedKVCacheWrapper(
+        torch.empty(128 << 20, dtype=torch.uint8, device=device), "NHD",
+        use_cuda_graph=True, use_tensor_cores=True,
+        paged_kv_indptr_buffer=torch.arange(rows + 1, dtype=torch.int32, device=device),
+        paged_kv_indices_buffer=torch.arange(rows, dtype=torch.int32, device=device),
+        paged_kv_last_page_len_buffer=torch.tensor(lengths, dtype=torch.int32, device=device))
+    wrapper.plan(torch.arange(rows + 1, dtype=torch.int32, device=device),
+                 torch.arange(rows, dtype=torch.int32, device=device),
+                 torch.tensor(lengths, dtype=torch.int32, device=device),
+                 qh, kvh, d, context, q_data_type=torch.bfloat16,
+                 kv_data_type=torch.bfloat16, sm_scale=scale)
+
+    def run(q, k, v, kcache, vcache):
+        return wrapper.run(q, (kcache.view(shape), vcache.view(shape)), return_lse=True,
+                           enable_pdl=pdl)
+
+    key = len(_ATTENTION)
+    _ATTENTION[key] = run
+
+    def rotate(x: torch.Tensor) -> torch.Tensor:
+        return x * cos + _rot_half(x) * sin
+
+    def merge_own_key(out, lse, q, k, v):
+        own = (q.float().view(rows, kvh, qh // kvh, d) * k.float()[:, :, None]).sum(-1)
+        own = own.view(rows, qh) * (scale * math.log2(math.e))
+        top = torch.maximum(lse, own)
+        old, new = torch.exp2(lse - top), torch.exp2(own - top)
+        value = v.float().repeat_interleave(qh // kvh, dim=1)
+        merged = (out.float() * old[..., None] + value * new[..., None]) / (old + new)[..., None]
+        return merged.to(q.dtype)
+
+    def step(t: Inputs) -> dict[str, torch.Tensor]:
+        x = t["embed"].index_select(0, t["token"].reshape(-1))
+        k_writes, v_writes = [], []
+        for layer in range(layers):
+            xn = _rms(x, t["ln1"][layer], cfg.eps)
+            q = _rms((xn @ t["wq"][layer].T).view(rows, qh, d), t["qn"][layer], cfg.eps)
+            k = _rms((xn @ t["wk"][layer].T).view(rows, kvh, d), t["kn"][layer], cfg.eps)
+            v = (xn @ t["wv"][layer].T).view(rows, kvh, d)
+            q, k = rotate(q), rotate(k)
+            k_writes.append(k)
+            v_writes.append(v)
+            o, lse = _gemma_attention(key, q, k, v, t["kcache"][layer], t["vcache"][layer])
+            o = merge_own_key(o, lse, q, k, v)
+            x = x + o.reshape(rows, qh * d) @ t["wo"][layer].T
+            xn = _rms(x, t["ln2"][layer], cfg.eps)
+            gate = xn @ t["wg"][layer].T
+            up = xn @ t["wu"][layer].T
+            x = x + (F.silu(gate) * up) @ t["wd"][layer].T
+        logits = (_rms(x, t["fnorm"], cfg.eps) @ t["embed"].T).float()
+        return {"logits": logits, "next_token": logits.argmax(-1).to(torch.int64),
+                "k_write": torch.stack(k_writes).contiguous(),
+                "v_write": torch.stack(v_writes).contiguous()}
 
     return step
 
@@ -726,7 +808,8 @@ def baseline_cache_dir() -> Path:
 
 def cached_timing_baselines(case: Case, inputs: Inputs, device: str, warmup: int, reps: int,
                             *, expected: dict, exact: dict,
-                            variants: tuple[str, ...] | None = None) -> dict:
+                            variants: tuple[str, ...] | None = None,
+                            options: dict | None = None) -> dict:
     """``timing_baselines``, reused across processes for the same contract.
 
     Compiling a whole-model baseline takes minutes, and every evaluation of a
@@ -747,7 +830,8 @@ def cached_timing_baselines(case: Case, inputs: Inputs, device: str, warmup: int
             versions[name] = None
     sources = [Path(__file__), Path(_module(case).__file__)]
     key = hashlib.sha256(json.dumps({
-        "case": case.to_dict(), "variants": variants, "warmup": warmup, "reps": reps,
+        "case": case.to_dict(), "variants": variants, "options": options,
+        "warmup": warmup, "reps": reps,
         "gpu": torch.cuda.get_device_name(device), "versions": versions,
         "sources": [hashlib.sha256(path.read_bytes()).hexdigest() for path in sources],
     }, sort_keys=True).encode()).hexdigest()
@@ -757,7 +841,7 @@ def cached_timing_baselines(case: Case, inputs: Inputs, device: str, warmup: int
     except (OSError, ValueError):
         pass
     result = timing_baselines(case, inputs, device, warmup, reps, expected=expected,
-                              exact=exact, variants=variants)
+                              exact=exact, variants=variants, options=options)
     if "best" in result:
         try:
             path.parent.mkdir(parents=True, exist_ok=True)
