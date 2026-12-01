@@ -365,6 +365,9 @@ def pick_regimes(log: StepLog, buckets: dict, batch_edges, kv_edges, family: str
     info = {"scorable_time_share": scorable / total, "merged": {}}
     if not cands:
         return [], info
+    for c in cands:   # before merging, so absorbed buckets keep their labels
+        c["batch_range"] = _range(batch_edges, c["bk"]) if batched else [1, 1]
+        c["kv_range"] = _range(kv_edges, c["kk"])
     while max_regimes and len(cands) > max_regimes:   # merge the lightest bucket into its nearest
         cands.sort(key=lambda c: c["time"])
         a, rest = cands[0], cands[1:]
@@ -375,8 +378,6 @@ def pick_regimes(log: StepLog, buckets: dict, batch_edges, kv_edges, family: str
         cands = rest
     for c in cands:
         c["weight"] = c["time"] / scorable
-        c["batch_range"] = _range(batch_edges, c["bk"]) if batched else [1, 1]
-        c["kv_range"] = _range(kv_edges, c["kk"])
     cands.sort(key=lambda c: (c["bk"], c["kk"]))
     return cands, info
 

@@ -40,7 +40,7 @@ def estimate_case(case: Case, bandwidth_tb_s: float = DEFAULT_B200_BANDWIDTH_TB_
         return result | {"status": "unavailable",
                          "reason": f"no traffic model for {case.family}"}
     p = case.params
-    batched = (case.family in ("dense_step", "quant_step")
+    batched = (case.family in ("dense_step", "quant_step", "moe_step")
                and (p["batch"] != 1 or bool(case.contexts)))
     if p["batch"] != 1 and not batched:
         return result | {"status": "unavailable",
@@ -92,13 +92,21 @@ def estimate_case(case: Case, bandwidth_tb_s: float = DEFAULT_B200_BANDWIDTH_TB_
                 raise ValueError(f"topk exceeds expert count: {case.id}")
             add("router_weights", layers * experts * hidden * BF16_BYTES,
                 "all router rows in each layer")
-            add("active_expert_weights", mlp_elements * topk * BF16_BYTES,
-                f"only the {topk} selected experts per layer")
+            if sequences == 1:
+                add("active_expert_weights", mlp_elements * topk * BF16_BYTES,
+                    f"only the {topk} selected experts per layer")
+            else:
+                # Distinct experts that B tokens select per layer, in expectation under
+                # uniform routing (the synthetic router is close to uniform): E(1-(1-k/E)^B).
+                active = experts * (1 - (1 - topk / experts) ** sequences)
+                add("active_expert_weights", round(mlp_elements * active) * BF16_BYTES,
+                    f"{active:.1f} distinct experts per layer expected for {sequences} "
+                    f"tokens with top-{topk} of {experts} under uniform routing")
             add("normalization_weights",
                 (layers * (2 * hidden + 2 * head_dim) + hidden) * BF16_BYTES,
                 "two layer norms, Q/K norms, and final norm in BF16")
-            add("input_embedding_row", hidden * BF16_BYTES,
-                "one BF16 embedding row")
+            add("input_embedding_row", sequences * hidden * BF16_BYTES,
+                "one BF16 embedding row per sequence")
             add("lm_head", vocab * hidden * BF16_BYTES,
                 "separate BF16 vocabulary head")
         elif case.family == "dense_step":
