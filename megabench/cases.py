@@ -190,6 +190,9 @@ CASES: tuple[Case, ...] = (
                     "hidden": 1024, "q_heads": 16, "kv_heads": 8,
                     "head_dim": 128, "intermediate": 3072, "vocab": 151936},
          "dense_llm", "p0", ready=True, atol=0.002, rtol=0.002,
+         # Strong library baseline (FlashInfer batch decode at batch > 1, cuBLAS/Inductor
+         # GEMMs, torch.compile + CUDA graph, PDL), timed with every evaluation.
+         baselines=("torch_compile_graph",), baseline_options=(("pdl", True),),
          note="Full 28-layer synthetic-weight decode; checkpoint tier pending."),
     Case("moe-step-qwen3-30b-a3b-b1-s128", "moe_step",
          "Qwen/Qwen3-30B-A3B", "decode",
