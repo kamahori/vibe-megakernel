@@ -726,7 +726,8 @@ def baseline_cache_dir() -> Path:
 
 def cached_timing_baselines(case: Case, inputs: Inputs, device: str, warmup: int, reps: int,
                             *, expected: dict, exact: dict,
-                            variants: tuple[str, ...] | None = None) -> dict:
+                            variants: tuple[str, ...] | None = None,
+                            options: dict | None = None) -> dict:
     """``timing_baselines``, reused across processes for the same contract.
 
     Compiling a whole-model baseline takes minutes, and every evaluation of a
@@ -747,7 +748,8 @@ def cached_timing_baselines(case: Case, inputs: Inputs, device: str, warmup: int
             versions[name] = None
     sources = [Path(__file__), Path(_module(case).__file__)]
     key = hashlib.sha256(json.dumps({
-        "case": case.to_dict(), "variants": variants, "warmup": warmup, "reps": reps,
+        "case": case.to_dict(), "variants": variants, "options": options,
+        "warmup": warmup, "reps": reps,
         "gpu": torch.cuda.get_device_name(device), "versions": versions,
         "sources": [hashlib.sha256(path.read_bytes()).hexdigest() for path in sources],
     }, sort_keys=True).encode()).hexdigest()
@@ -757,7 +759,7 @@ def cached_timing_baselines(case: Case, inputs: Inputs, device: str, warmup: int
     except (OSError, ValueError):
         pass
     result = timing_baselines(case, inputs, device, warmup, reps, expected=expected,
-                              exact=exact, variants=variants)
+                              exact=exact, variants=variants, options=options)
     if "best" in result:
         try:
             path.parent.mkdir(parents=True, exist_ok=True)

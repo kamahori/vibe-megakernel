@@ -197,7 +197,8 @@ def _evaluate_shape(case: Case, submission: Path, record: dict, *, device: str,
             record["compiled_baselines"] = cached_timing_baselines(
                 case, perf_inputs, device, warmup, reps,
                 expected=expected, exact=exact,
-                variants=None if compiled_baselines else case.baselines)
+                variants=None if compiled_baselines else case.baselines,
+                options=dict(case.baseline_options) or None)
             del expected, exact
         record["launch_audit"] = _audit_launches(candidate, perf_inputs, device,
                                                  case.max_gpu_launches)
