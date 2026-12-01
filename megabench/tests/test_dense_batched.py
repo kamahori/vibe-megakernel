@@ -143,9 +143,16 @@ class SolTests(unittest.TestCase):
         self.assertEqual(by["logits_writes"], 4 * p["vocab"] * 4)
 
     def test_other_families_stay_batch_one(self) -> None:
-        moe = next(c for c in CASES if c.family == "moe_step")
-        row = estimate_case(replace(moe, params=moe.params | {"batch": 2}))
+        # dense_step, quant_step and moe_step have batched traffic models; a family with a
+        # batch-one model only must still refuse batch > 1.
+        spec = next(c for c in CASES if c.family == "spec_target_step")
+        self.assertEqual(estimate_case(spec)["status"], "estimated")
+        row = estimate_case(replace(spec, params=spec.params | {"batch": 2}))
         self.assertEqual(row["status"], "unavailable")
+        self.assertIn("batch one", row["reason"])
+        moe = next(c for c in CASES if c.family == "moe_step")
+        self.assertEqual(
+            estimate_case(replace(moe, params=moe.params | {"batch": 2}))["status"], "estimated")
 
 
 if __name__ == "__main__":
