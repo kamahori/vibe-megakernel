@@ -6,7 +6,9 @@ Method guidance for megakernel work, one skill per directory:
   GEMV and GEMM, attention, sequential inner loops and work distribution, with the questions that
   decide among them.
 - `megakernel-phase-profiling`: split the kernel into phases, time them, and gate codegen
-  changes (`scripts/codegen_gate.py` on cuda, `scripts/codegen_gate_amd.py` on rocm).
+  changes (`scripts/codegen_gate.py` on cuda, `scripts/codegen_gate_amd.py` on rocm); on rocm,
+  `scripts/att_report.py` turns a thread trace of the warmed call into per-line and per-call-site
+  stall cycles.
 - `megakernel-microbench`: study the slowest or furthest-from-floor phase in isolated
   microbenchmarks; these do not use rounds.
 - `blackwell-tensor-core-design`: evaluate Blackwell tensor-core designs (cuda backend only).

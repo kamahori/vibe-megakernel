@@ -127,7 +127,8 @@ Collect these per phase. They are signals for forming hypotheses, not proof.
 - Units of work per CTA, to see balance.
 - Bytes moved and FLOPs.
 - NCU source-level counters from `./profile_candidate` with source correlation,
-  attributed to the phase's code region.
+  attributed to the phase's code region. On AMD: per-line stall cycles from
+  `scripts/att_report.py` (section 9).
 
 Example hypotheses these can suggest: high live registers with spills; few active warps;
 uneven work per CTA. Test each one with a measurement before acting on it.
@@ -140,6 +141,80 @@ Keep a short table in the workspace notes. Update it every round.
 |-------|------|-------|-------------|------------------|------------|
 
 Later rounds reuse it. Record what you tried and what moved.
+
+## 9. AMD: where the waves stall (thread trace)
+
+The timeline says which phase is long. It does not say what the waves wait on inside it.
+On AMD, use a thread trace (ATT) of the warmed call for that. It records every instruction of
+the waves on one CU, with issue cycles and stall cycles, mapped to your source lines.
+The whole grid runs as usual, so grid barriers and dataflow waits behave as in production.
+
+Build for it:
+- `att_report.py` runs the candidate with `MEGABENCH_LINE_TABLES=1` in the environment. Make your
+  build add `-gline-tables-only` (hipcc flag, or a hiprtc option) only when it is set, and put the
+  flag in the build cache key so the traced build is not reused for timing:
+  ```
+  flags = ["-O3", "--offload-arch=gfx942", ...]
+  if os.environ.get("MEGABENCH_LINE_TABLES") == "1":
+      flags.append("-gline-tables-only")
+  ```
+- Do not use `-g`. It changes instruction scheduling and register assignment, so you would be
+  tracing a different kernel. The report prints the build kind it found (`line-tables`, `full-g`
+  or `none`) and warns on the last two.
+- To confirm: `codegen_gate_amd.py identical --production <prod build> --candidate <line-table build>`
+  must pass. Then the trace describes the production code.
+
+Run it (from the workspace root):
+```
+python3 megakernel_skills/megakernel-phase-profiling/scripts/att_report.py --kernel REGEX \
+    [--cu auto --want 2 | --cu 0,5] [--se-mask 0x1] [--ranges barrier:103-140,gemv:48-100,...] \
+    [--source mk.cu --line-offset N]
+```
+- `--cu auto` (the default) traces CUs 0, 1, 2, ... one run each until `--want` of them ran waves
+  of the kernel. Some CU ids do not exist in every shader engine; empty traces are skipped.
+  Each run takes seconds and writes `reports/att-*/cuN.md` and `.json`.
+- `--ranges` sums kernel-body lines (call sites, see below) into named phases.
+- If you compile a string with a prefix in front of your file (hiprtc), pass `--line-offset`
+  with the number of prefix lines, and `--source` with your file.
+- `--from-dir reports/att-*/cuN` re-analyzes an earlier trace without a GPU.
+
+What you get:
+- the dispatch time, and the lifetime of each traced wave (it should match the kernel time);
+- the share of traced wave-cycles per instruction class:
+  `s_waitcnt`, `s_barrier`, `s_sleep`, vmem, lds, valu, mfma, scalar;
+- hottest lines: the innermost line of your source each instruction came from (inside a helper,
+  the helper's line), with `<-` the kernel-body lines that called it and their shares. Code from
+  ROCm or hiprtc headers (`__syncthreads`, atomics, math) is listed under the line of yours that
+  used it, with the header in `[via ...]`;
+- hottest call sites: the same cycles grouped by the kernel-body line that reached them, with
+  `->` the helper lines they went to. A grid barrier or block reduction called from six phases
+  appears six times here, once per caller;
+- the most-stalled single instructions, with their ISA and caller.
+
+Call sites come from the inline records of the line tables (llvm-symbolizer on the traced code
+object). Without them the report says `attribution: decoder file:line` and charges header code to
+the preceding line of yours in program order.
+
+How to read it:
+- The shares are wave-cycles on the traced CU. Each wave's cycles add up to its lifetime.
+  A share is the part of those waves' time spent at that line. It is not grid wall time.
+- Barrier waits depend on the CU. A CU that arrives early waits longer than the last one.
+  Compare the traced CUs (and another `--se-mask`) before you trust a barrier-wait share.
+- Cross-check with `./timeline_candidate`. If the trace and the timeline disagree about the
+  biggest phase, find out why before you act.
+
+Typical signatures. Each one is a hypothesis to test with a build of the full kernel, not a verdict:
+- `s_waitcnt vmcnt(0)` (or `s_waitcnt 0`) just before a barrier arrival or a flag store:
+  the cost of waiting for your own stores to be acknowledged (a release).
+- A hot agent-scope fence (`buffer_wbl2`, `buffer_inv`, or the fence line itself) at a barrier:
+  L2 writeback or invalidate on every arrival. See `cdna-sync-and-memory` for cheaper hand-offs.
+- `s_barrier` inside the grid-barrier helper: the other waves of the block wait while one
+  wave spins. Its size is the grid barrier's latency plus the CU's imbalance.
+- Spin loads and `s_sleep` at a poll loop: waiting on another CU (a dataflow flag or a barrier counter).
+- `s_waitcnt vmcnt(N)` on weight loads in a GEMV: memory-bound. Compare bytes in flight and
+  prefetch depth with the HBM floor from `./sol_info`.
+
+Add a "stall source" column to your per-phase table (§8) with the class and line that dominate each phase.
 
 ## Companion skills
 
