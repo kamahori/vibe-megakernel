@@ -6,4 +6,5 @@
 files = ["megakernel-phase-profiling/scripts/codegen_gate.py"]
 
 [rocm]
-files = ["megakernel-phase-profiling/scripts/codegen_gate_amd.py"]
+files = ["megakernel-phase-profiling/scripts/codegen_gate_amd.py",
+         "megakernel-phase-profiling/scripts/att_report.py"]
