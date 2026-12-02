@@ -16,18 +16,28 @@ import torch.distributed as dist
 import torch.nn.functional as F
 
 from ..cases import Case
-from .common import rms
+from .common import EMBED_FAN_IN, residual_fan_in, rms
 from .distributed import matrix, seed_for, reduce_sum, greedy_token
 from .frontier import route
 from .parallel import initialize
 from .quantization import pack_mxfp4, unpack_mxfp4
 
 
+# Attention residuals restart the running sum at every block boundary, and a
+# layer reads a softmax average of the block sums in which the embedding block
+# has a weight of roughly 1/blocks. Relative to what a layer reads, branch
+# updates are therefore several times larger than in a plain residual stream,
+# and with common.residual_gain alone the full 93-layer step stays chaotic
+# (logits 4-36% from the FP32 oracle). Kimi branch outputs take a further
+# 1/ATTENTION_RESIDUAL_DIVISOR, which keeps the reference within 4% on logits.
+ATTENTION_RESIDUAL_DIVISOR = 4
+
+
 def full_layer(case: Case, layer: int) -> bool:
     return (layer+1)%4 == 0 or layer == case.params['layers']-1
 
 
-def mxfp4_matrix(seed, name, rows, cols, device, *, row_range=None, col_range=None):
+def mxfp4_matrix(seed, name, rows, cols, device, *, row_range=None, col_range=None, fan_in=None):
     r0,r1 = row_range or (0,rows)
     c0,c1 = col_range or (0,cols)
     if c0%32 or c1%32:
@@ -36,7 +46,7 @@ def mxfp4_matrix(seed, name, rows, cols, device, *, row_range=None, col_range=No
     scales = torch.empty((r1-r0,(c1-c0)//32),device=device,dtype=torch.uint8)
     for start in range(r0,r1,128):
         end = min(start+128,r1)
-        raw = matrix(seed,name,rows,cols,cols,device,row_range=(start,end),col_range=(c0,c1))
+        raw = matrix(seed,name,rows,cols,fan_in or cols,device,row_range=(start,end),col_range=(c0,c1))
         packed,scale = pack_mxfp4(raw)
         blocks[start-r0:end-r0].copy_(packed)
         scales[start-r0:end-r0].copy_(scale)
@@ -56,8 +66,14 @@ def make_inputs(case: Case, seed: int, device: str, *, rank: int | None = None):
     split = lambda n:(rank*(n//tp),(rank+1)*(n//tp))
     values = {'token':torch.tensor(seed_for(seed,'token')%p['vocab'],device=device),
               'reset':torch.tensor(seed%3 == 0,device=device)}
+    # Synthetic weights are conditioned (common.py): a unit-RMS embedding, and
+    # every projection into the residual stream (attention o, dense down,
+    # latent up, shared-expert down) sampled with common.residual_gain, here
+    # divided by ATTENTION_RESIDUAL_DIVISOR.
+    residual = {'o','down','latent_up','shared_down'}
     for name in ('embed','lm_head'):
-        values[name] = matrix(seed,name,p['vocab'],h,h,device,row_range=split(p['vocab']))
+        values[name] = matrix(seed,name,p['vocab'],h,EMBED_FAN_IN if name == 'embed' else h,device,
+                              row_range=split(p['vocab']))
     for name in ('fnorm','output_res_norm'):
         values[name] = (matrix(seed,name,1,h,100,device)[0].float()+1).to(torch.bfloat16)
     values['output_res_proj'] = matrix(seed,'output_res_proj',1,h,h,device)[0]
@@ -68,7 +84,8 @@ def make_inputs(case: Case, seed: int, device: str, *, rank: int | None = None):
     for layer in range(p['layers']):
         prefix = f'l{layer}_'
         def weight(name,rows,cols,rr=None,cr=None):
-            values[prefix+name] = matrix(seed,prefix+name,rows,cols,cols,device,row_range=rr,col_range=cr)
+            fan_in = residual_fan_in(cols,p['layers'])*ATTENTION_RESIDUAL_DIVISOR**2 if name in residual else cols
+            values[prefix+name] = matrix(seed,prefix+name,rows,cols,fan_in,device,row_range=rr,col_range=cr)
         def norm(name,width):
             values[prefix+name] = (matrix(seed,prefix+name,1,width,100,device)[0].float()+1).to(torch.bfloat16)
         if full_layer(case,layer):

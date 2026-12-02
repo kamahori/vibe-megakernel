@@ -27,7 +27,7 @@ import torch.distributed as dist
 import torch.nn.functional as F
 
 from ..cases import Case
-from .common import rms
+from .common import EMBED_FAN_IN, residual_fan_in, rms
 from .distributed import matrix, seed_for, reduce_sum, greedy_token
 from .parallel import initialize
 from .quantization import (FP8_BLOCK, pack_fp8_activation, pack_fp8_weight,
@@ -39,8 +39,11 @@ def indexer_layer(case: Case, layer: int) -> bool:
 
 
 def fp8_matrix(seed: int, name: str, rows: int, cols: int, device: str,
-               power_of_two: bool, *, row_range=None, col_range=None):
-    """Quantize canonical global blocks before selecting rank-local shards."""
+               power_of_two: bool, *, row_range=None, col_range=None, fan_in: int | None = None):
+    """Quantize canonical global blocks before selecting rank-local shards.
+
+    ``fan_in`` (default ``cols``) sets the BF16 sample's scale before quantization.
+    """
     r0, r1 = row_range or (0, rows)
     c0, c1 = col_range or (0, cols)
     if r0 % FP8_BLOCK or c0 % FP8_BLOCK or (r1 != rows and r1 % FP8_BLOCK) or (c1 != cols and c1 % FP8_BLOCK):
@@ -51,11 +54,25 @@ def fp8_matrix(seed: int, name: str, rows: int, cols: int, device: str,
     for start in range(r0, r1, FP8_BLOCK):
         end = min(start + FP8_BLOCK, rows)
         # Sampling is independent of TP, including each global block's scale.
-        source = matrix(seed, name, rows, cols, cols, device, row_range=(start, end))
+        source = matrix(seed, name, rows, cols, fan_in or cols, device, row_range=(start, end))
         block, scale = pack_fp8_weight(source, power_of_two=power_of_two)
         payload[start-r0:end-r0].copy_(block[:, c0:c1])
         scales[(start-r0)//FP8_BLOCK].copy_(scale[0, c0//FP8_BLOCK:math.ceil(c1/FP8_BLOCK)])
     return payload, scales
+
+
+# Synthetic GLM weights are conditioned so the 78-layer step is not chaotic
+# (common.py): unit-RMS embedding, and residual-branch outputs (attention o,
+# dense and expert down, shared-expert down) with common.residual_gain.
+CONDITIONED = frozenset({'glm52_step'})
+RESIDUAL_OUTPUTS = frozenset({'o', 'down', 'shared_down'})
+
+
+def weight_fan_in(case: Case, name: str, cols: int) -> int:
+    """Sampling fan-in of the synthetic weight ``name`` with ``cols`` inputs."""
+    if case.family in CONDITIONED and name in RESIDUAL_OUTPUTS:
+        return residual_fan_in(cols, case.params['layers'])
+    return cols
 
 
 def _check_topology(case: Case, rank: int) -> None:
@@ -81,7 +98,8 @@ def global_inputs(case: Case, seed: int, device: str, *, rank: int) -> dict[str,
     rows = (rank * (p['vocab'] // tp), (rank + 1) * (p['vocab'] // tp))
     values = {'token': torch.tensor(seed_for(seed, 'token') % p['vocab'], device=device)}
     for name in ('embed', 'lm_head'):
-        values[name] = matrix(seed, name, p['vocab'], h, h, device, row_range=rows)
+        fan_in = EMBED_FAN_IN if name == 'embed' and case.family in CONDITIONED else h
+        values[name] = matrix(seed, name, p['vocab'], h, fan_in, device, row_range=rows)
     values['fnorm'] = (matrix(seed, 'fnorm', 1, h, 100, device)[0].float() + 1).to(torch.bfloat16)
     values['ln1'] = (matrix(seed, 'ln1', p['layers'], h, 100, device).float() + 1).to(torch.bfloat16)
     values['ln2'] = (matrix(seed, 'ln2', p['layers'], h, 100, device).float() + 1).to(torch.bfloat16)
@@ -122,7 +140,8 @@ def layer_inputs(case: Case, seed: int, layer: int, device: str, *, rank: int) -
     values = {}
     prefix = f'l{layer}_'
     def weight(name, rows, cols, rr=None, cr=None):
-        quant, scale = fp8_matrix(seed, prefix+name, rows, cols, device, power, row_range=rr, col_range=cr)
+        quant, scale = fp8_matrix(seed, prefix+name, rows, cols, device, power, row_range=rr, col_range=cr,
+                                  fan_in=weight_fan_in(case, name, cols))
         values[prefix+name], values[prefix+name+'_scale'] = quant, scale
     for name, width in (('qn', qrank), ('kn', krank)):
         values[prefix+name] = (matrix(seed, prefix+name, 1, width, 100, device)[0].float()+1).to(torch.bfloat16)
@@ -166,7 +185,8 @@ def layer_inputs(case: Case, seed: int, layer: int, device: str, *, rank: int) -
             weights = torch.empty((experts, r, c), device=device, dtype=torch.float8_e4m3fn)
             scales = torch.empty((experts, math.ceil(r/128), math.ceil(c/128)), device=device)
             for expert in range(experts):
-                quant, scale = fp8_matrix(seed, prefix+name+f':{expert}', rows, cols, device, power, row_range=rr, col_range=cr)
+                quant, scale = fp8_matrix(seed, prefix+name+f':{expert}', rows, cols, device, power, row_range=rr, col_range=cr,
+                                          fan_in=weight_fan_in(case, name, cols))
                 weights[expert].copy_(quant)
                 scales[expert].copy_(scale)
             values[prefix+name], values[prefix+name+'_scale'] = weights, scales

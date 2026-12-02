@@ -7,7 +7,8 @@ import torch
 from .references.moe import MoeConfig, MoeRefDecoder
 
 from ..cases import Case
-from .common import fill_layer_weights, random_norm, random_weight
+from .common import (fill_layer_weights, random_embedding, random_norm, random_weight,
+                     residual_fan_in)
 
 
 WEIGHT_NAMES = (
@@ -43,14 +44,16 @@ def make_inputs(case: Case, seed: int, device: str) -> dict[str, torch.Tensor]:
         "wq": fill_layer_weights(g, device, (layers, qdim, h), h),
         "wk": fill_layer_weights(g, device, (layers, kdim, h), h),
         "wv": fill_layer_weights(g, device, (layers, kdim, h), h),
-        "wo": fill_layer_weights(g, device, (layers, h, qdim), qdim),
+        # Residual-branch outputs and the embedding are conditioned (common.py).
+        "wo": fill_layer_weights(g, device, (layers, h, qdim), residual_fan_in(qdim, layers)),
         "qn": random_norm(g, device, (layers, d)),
         "kn": random_norm(g, device, (layers, d)),
         "wrt": fill_layer_weights(g, device, (layers, experts, h), h),
         "wg": fill_layer_weights(g, device, (layers, experts, inter, h), h),
         "wu": fill_layer_weights(g, device, (layers, experts, inter, h), h),
-        "wd": fill_layer_weights(g, device, (layers, experts, h, inter), inter),
-        "embed": random_weight(g, device, (cfg.vocab, h), h),
+        "wd": fill_layer_weights(g, device, (layers, experts, h, inter),
+                                 residual_fan_in(inter, layers)),
+        "embed": random_embedding(g, device, (cfg.vocab, h)),
         "lm_head": random_weight(g, device, (cfg.vocab, h), h),
         "kcache": random_weight(g, device, (layers, p["context"], cfg.kv_heads, d), d),
         "vcache": random_weight(g, device, (layers, p["context"], cfg.kv_heads, d), d),
