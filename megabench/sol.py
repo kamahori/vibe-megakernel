@@ -11,26 +11,140 @@ step. It omits scratch traffic, synchronization, and instruction cost.
 
 from __future__ import annotations
 
+import functools
 import math
+import re
 
 from .cases import Case
 
 
 DEFAULT_B200_BANDWIDTH_TB_S = 8.0
 DEFAULT_B200_BANDWIDTH_SOURCE = "https://www.nvidia.com/en-eu/data-center/dgx-b200/"
+REFERENCE_GPU = "NVIDIA B200"
+
+# Peak DRAM bandwidth (TB/s per GPU, vendor datasheets) by device name, as
+# torch.cuda.get_device_name reports it on CUDA and ROCm. First match wins, so
+# specific names (H100 NVL, A100 80GB PCIe, L40S, RTX 5060 Laptop) come before
+# their families. The floors are agent feedback only: the grader's score and the
+# regime weights (from the case's regime file) never read them, so they stay
+# comparable across GPUs.
+HBM_PEAK_TB_S: tuple[tuple[str, str, float], ...] = (
+    (r"\bg?b300\b", "NVIDIA B300", 8.0),
+    (r"\bg?b200\b", "NVIDIA B200", 8.0),
+    (r"\bh200\b", "NVIDIA H200", 4.8),
+    (r"\bh100\b.*\bnvl\b", "NVIDIA H100 NVL", 3.9),
+    (r"\bh100\b.*\bpcie\b", "NVIDIA H100 PCIe", 2.0),
+    (r"\bh100\b", "NVIDIA H100 SXM", 3.35),
+    (r"\bh800\b", "NVIDIA H800", 3.35),
+    (r"\bh20\b", "NVIDIA H20", 4.0),
+    (r"\ba100\b.*80\s*gb.*\bpcie\b|\ba100\b.*\bpcie\b.*80\s*gb", "NVIDIA A100 80GB PCIe",
+     1.935),
+    (r"\ba100\b.*80\s*gb", "NVIDIA A100 80GB SXM", 2.039),
+    (r"\ba100\b", "NVIDIA A100 40GB", 1.555),
+    (r"\bl40s\b", "NVIDIA L40S", 0.864),
+    (r"\bl40\b", "NVIDIA L40", 0.864),
+    (r"\bl4\b", "NVIDIA L4", 0.3),
+    (r"\ba10g?\b", "NVIDIA A10/A10G", 0.6),
+    (r"rtx pro 6000 blackwell", "NVIDIA RTX PRO 6000 Blackwell", 1.792),
+    (r"rtx 6000 ada", "NVIDIA RTX 6000 Ada", 0.96),
+    (r"rtx 5090", "NVIDIA GeForce RTX 5090", 1.792),
+    (r"rtx 4090", "NVIDIA GeForce RTX 4090", 1.008),
+    (r"rtx 5060 laptop", "NVIDIA GeForce RTX 5060 Laptop", 0.384),
+    (r"rtx 5060\b", "NVIDIA GeForce RTX 5060", 0.448),
+    (r"\bmi35[05]x\b", "AMD Instinct MI350X/MI355X", 8.0),
+    (r"\bmi325x\b", "AMD Instinct MI325X", 6.0),
+    (r"\bmi300[xa]?\b", "AMD Instinct MI300X/MI300A", 5.3),
+    (r"\bmi250x?\b", "AMD Instinct MI250/MI250X", 3.2),
+    (r"\bmi210\b", "AMD Instinct MI210", 1.6),
+)
+# ROCm fallback when the marketing name is missing: the gfx arch (gcnArchName).
+ROCM_ARCH_TB_S = {"gfx950": ("AMD Instinct MI350 series (gfx950)", 8.0),
+                  "gfx942": ("AMD Instinct MI300 series (gfx942)", 5.3),
+                  "gfx90a": ("AMD Instinct MI210 (gfx90a)", 1.6)}
+
+
+def lookup_hbm_tb_s(name: str | None, arch: str | None = None) -> tuple[str, float] | None:
+    """(table label, TB/s) for a device name or ROCm gfx arch; None when unknown."""
+    lowered = (name or "").lower()
+    for pattern, label, tb_s in HBM_PEAK_TB_S:
+        if lowered and re.search(pattern, lowered):
+            return label, tb_s
+    base = (arch or "").split(":")[0]
+    return ROCM_ARCH_TB_S.get(base)
+
+
+@functools.lru_cache(maxsize=1)
+def detect_gpu() -> tuple[str | None, str | None]:
+    """(device name, ROCm gfx arch or None) of the current torch device; (None, None) without one.
+
+    Queries device properties only (no tensor, no CUDA context), and every MegaBench child
+    process is a fresh subprocess, so this is safe in a parent process."""
+    try:
+        import torch
+
+        if not torch.cuda.is_available():
+            return None, None
+        index = torch.cuda.current_device()
+        name = torch.cuda.get_device_name(index)
+        arch = None
+        if getattr(torch.version, "hip", None):
+            arch = getattr(torch.cuda.get_device_properties(index), "gcnArchName", None)
+        return name, arch
+    except Exception:  # noqa: BLE001 - no torch or no driver: fall back to the reference GPU
+        return None, None
+
+
+def resolve_hbm_bandwidth(explicit: float | dict | None = None, *, gpu_name: str | None = None,
+                          arch: str | None = None) -> dict:
+    """The peak HBM bandwidth a floor uses, with the GPU it belongs to and why.
+
+    Order: an explicit value (``--bandwidth-tb-s``; an already resolved dict passes through),
+    the table entry of the visible GPU (or *gpu_name*), else the B200 reference (8 TB/s),
+    labeled as such."""
+    if isinstance(explicit, dict):
+        return explicit
+    if explicit is not None:
+        if not math.isfinite(explicit) or explicit <= 0:
+            raise ValueError("bandwidth_tb_s must be finite and positive")
+        return {"tb_s": float(explicit), "gpu": gpu_name or "unspecified GPU",
+                "source": "--bandwidth-tb-s"}
+    if gpu_name is None:
+        gpu_name, arch = detect_gpu()
+    if gpu_name is None and arch is None:
+        return {"tb_s": DEFAULT_B200_BANDWIDTH_TB_S,
+                "gpu": f"{REFERENCE_GPU} (reference; no GPU visible)",
+                "source": "reference default; pass --bandwidth-tb-s for another GPU"}
+    hit = lookup_hbm_tb_s(gpu_name, arch)
+    if hit is None:
+        return {"tb_s": DEFAULT_B200_BANDWIDTH_TB_S,
+                "gpu": f"{gpu_name or arch} (unknown; {REFERENCE_GPU} reference assumed)",
+                "source": "reference default; pass --bandwidth-tb-s for this GPU"}
+    return {"tb_s": hit[1], "gpu": gpu_name or hit[0],
+            "source": f"peak HBM table entry {hit[0]}"}
+
+
+def bandwidth_label(bw: dict) -> str:
+    """One line naming the bandwidth and GPU a floor assumes."""
+    return f"{bw['tb_s']:g} TB/s peak HBM, {bw['gpu']} ({bw['source']})"
 BF16_BYTES = 2
 FP32_BYTES = 4
 INT64_BYTES = 8
 
 
-def estimate_case(case: Case, bandwidth_tb_s: float = DEFAULT_B200_BANDWIDTH_TB_S,
+def estimate_case(case: Case, bandwidth_tb_s: float | dict | None = None,
                   measured_ms: float | None = None) -> dict:
-    """Return a transparent HBM floor for one ready, batch-one case."""
-    if not math.isfinite(bandwidth_tb_s) or bandwidth_tb_s <= 0:
-        raise ValueError("bandwidth_tb_s must be finite and positive")
+    """Return a transparent HBM floor for one ready, batch-one case.
+
+    Without *bandwidth_tb_s* the floor uses ``resolve_hbm_bandwidth()``: the visible GPU's
+    peak HBM bandwidth, or the B200 reference. A dict from
+    ``resolve_hbm_bandwidth`` is used as is (it carries the GPU name)."""
     if measured_ms is not None and (not math.isfinite(measured_ms) or measured_ms <= 0):
         raise ValueError("measured_ms must be finite and positive")
-    result: dict = {"case_id": case.id, "status": "estimated"}
+    bw = resolve_hbm_bandwidth(bandwidth_tb_s)
+    bandwidth_tb_s = bw["tb_s"]
+    result: dict = {"case_id": case.id, "status": "estimated",
+                    "hbm_bandwidth_tb_s": bandwidth_tb_s, "hbm_gpu": bw["gpu"],
+                    "hbm_bandwidth_source": bw["source"]}
     if not case.ready:
         return result | {"status": "unavailable", "reason": case.note}
     if work_model(case):
@@ -151,7 +265,8 @@ def estimate_case(case: Case, bandwidth_tb_s: float = DEFAULT_B200_BANDWIDTH_TB_
 
 
 # Dense tensor-core peaks per B200 (the datasheet's sparse figures halved) and
-# NVLink 5 bandwidth per direction. FP8 x FP4 MMAs issue at the FP8 rate.
+# NVLink 5 bandwidth per direction. FP8 x FP4 MMAs issue at the FP8 rate. Only the
+# HBM bound follows the GPU; these two stay B200 figures (peaks_source says so).
 B200_DENSE_TFLOPS = {"bf16": 2250.0, "fp8": 4500.0}
 B200_NVLINK_GB_S = 900.0
 B200_PEAKS_SOURCE = "https://resources.nvidia.com/en-us-dgx-systems/dgx-b200-datasheet"

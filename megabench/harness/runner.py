@@ -24,8 +24,8 @@ from typing import Callable
 
 from ..heartbeat import beat
 from ..cases import Case, load_regimes, select_cases
-from ..sol import (DEFAULT_B200_BANDWIDTH_SOURCE,
-                   DEFAULT_B200_BANDWIDTH_TB_S, estimate_case)
+from ..sol import (DEFAULT_B200_BANDWIDTH_SOURCE, bandwidth_label, estimate_case,
+                   resolve_hbm_bandwidth)
 from ..workloads import make_inputs, reference
 from .benchmark import _audit_launches, _measure
 from .correctness import check_trials
@@ -478,8 +478,11 @@ def _run_one(args: argparse.Namespace, case: Case, tempdir: Path) -> dict:
                 "reason": f"could not start worker: {type(exc).__name__}: {exc}"}
 
 
-def _estimate_regimes(case: Case, bandwidth: float, measured_ms: float | None) -> dict:
-    """Per-regime floors and their weighted sum; measured_ms is the weighted candidate time."""
+def _estimate_regimes(case: Case, bandwidth: float | dict | None,
+                      measured_ms: float | None) -> dict:
+    """Per-regime floors and their weighted sum; measured_ms is the weighted candidate time.
+
+    The weights are the case's regime weights; they never depend on the GPU or its floor."""
     pairs = case.regime_cases()
     total = sum(regime["weight"] for regime, _ in pairs)
     subs = [estimate_case(sub, bandwidth) | {"regime_id": regime["id"],
@@ -574,9 +577,9 @@ def main(argv: list[str] | None = None) -> int:
     sol.add_argument("--suite", choices=("core", "p0", "p1", "p2", "p3", "planned", "all"),
                      default="core")
     sol.add_argument("--case", help="show one case, regardless of suite")
-    sol.add_argument("--bandwidth-tb-s", type=float,
-                     default=DEFAULT_B200_BANDWIDTH_TB_S,
-                     help="assumed peak HBM TB/s per GPU (default: B200 8.0)")
+    sol.add_argument("--bandwidth-tb-s", type=float, default=None,
+                     help="assumed peak HBM TB/s per GPU (default: the visible GPU's table "
+                          "entry, else the B200 reference 8.0)")
     sol.add_argument("--measured-ms", type=float,
                      help="candidate CUDA-event median in ms; requires --case")
     sol.add_argument("--result", type=Path,
@@ -662,15 +665,19 @@ def main(argv: list[str] | None = None) -> int:
                 measured_ms = row.get("candidate_timing", {}).get("cuda_event_p50_ms")
                 if measured_ms is None:
                     raise ValueError("--result has no candidate CUDA-event median")
-            estimates = [_estimate_regimes(case, args.bandwidth_tb_s, measured_ms)
+            bw = resolve_hbm_bandwidth(args.bandwidth_tb_s)
+            args.bandwidth_tb_s = bw["tb_s"]
+            estimates = [_estimate_regimes(case, bw, measured_ms)
                          if case.regimes else
-                         estimate_case(case, args.bandwidth_tb_s, measured_ms)
+                         estimate_case(case, bw, measured_ms)
                          for case in cases]
         except (ValueError, OSError, KeyError, TypeError) as exc:
             parser.error(str(exc))
         report = {
             "method": "optimistic_one_read_hbm_floor",
             "assumed_bandwidth_tb_s_per_gpu": args.bandwidth_tb_s,
+            "bandwidth_gpu": bw["gpu"],
+            "bandwidth_source": bw["source"],
             "default_b200_bandwidth_source": DEFAULT_B200_BANDWIDTH_SOURCE,
             "assumptions": [
                 "Count each used weight and needed old KV element once, plus required outputs.",
@@ -678,14 +685,14 @@ def main(argv: list[str] | None = None) -> int:
                 "Peak bandwidth, perfect reuse, and no scratch, synchronization, or compute costs are assumed.",
                 "This is an HBM lower bound, not a prediction of achievable runtime.",
                 "TTS, VLA, world-model and MegaMoE rows also report dense B200 tensor-core and NVLink "
-                "bounds; their floor_ms is the largest of the three.",
+                "bounds (B200 figures on every GPU); their floor_ms is the largest of the three.",
             ],
             "cases": estimates,
         }
         if args.json:
             print(json.dumps(report, indent=2))
         else:
-            print(f"Optimistic one-read HBM floor at {args.bandwidth_tb_s:g} TB/s per GPU")
+            print(f"Optimistic one-read HBM floor at {bandwidth_label(bw)}")
             print("Peak-bandwidth lower bound; excludes compute, scratch, and synchronization.")
             for item in estimates:
                 if item["status"] == "estimated":
