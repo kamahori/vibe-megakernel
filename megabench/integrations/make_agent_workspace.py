@@ -82,6 +82,7 @@ REFERENCE_FILES = {
     "tts_frame_step": ("csm.py", "common.py"),
     "vla_action_step": ("pi05.py", "vision.py", "gemma.py", "common.py"),
     "world_frame_step": ("waypoint.py", "common.py"),
+    "wam_action_step": ("flux3_action.py", "common.py"),
     "megamoe_layer": ("megamoe.py", "distributed.py", "parallel.py", "quantization.py", "common.py"),
     "dsv41_dspark_step": ("dsv41.py", "distributed.py", "parallel.py", "quantization.py", "common.py"),
 }
@@ -106,6 +107,7 @@ OUTPUT_KEYS = {
     "tts_frame_step": ("codes", "logits", "k_write", "v_write"),
     "vla_action_step": ("actions",),
     "world_frame_step": ("latent", "k_write", "v_write"),
+    "wam_action_step": ("actions", "video_latent"),
     "megamoe_layer": ("y",),
     "dsv41_dspark_step": ("logits", "verify_tokens", "accepted_count", "committed_tokens", "draft_tokens",
                           "draft_logits", "draft_confidence", "draft_window_kv_write", "draft_expert_ids",

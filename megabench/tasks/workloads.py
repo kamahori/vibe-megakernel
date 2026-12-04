@@ -23,7 +23,7 @@ TASK_MODULES = {
     "kimi_k3_step": "kimi", "glm53_flash_step": "glm53", "kimi_k3_layer": "kimi_layer",
     "tts_frame_step": "csm", "vla_action_step": "pi05",
     "world_frame_step": "waypoint", "megamoe_layer": "megamoe",
-    "dsv41_dspark_step": "dsv41",
+    "dsv41_dspark_step": "dsv41", "wam_action_step": "flux3_action",
 }
 
 

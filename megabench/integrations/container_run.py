@@ -206,6 +206,12 @@ SLOW_CASE_LIMITS = {
     "world-frame-step-waypoint15-1b-f128-trn2-nc1": {
         "accuracy_timeout": 3000, "benchmark_timeout": 3000,
         "benchmark_settings": {"trials": 1}},
+    # FLUX 3 Action: per trial on trn2.3xlarge's 12 vCPUs, 35 s of inputs (12.9 GiB), 8 BF16
+    # reference passes (~160 s) and 8 FP32 oracle passes (~330 s): ~9 min, before the
+    # candidate's Neuron compile.
+    "wam-chunk-step-flux3-action-7b-droid-trn2-nc1": {
+        "accuracy_timeout": 4800, "benchmark_timeout": 3000,
+        "benchmark_settings": {"trials": 1}},
 }
 BARE_EVALUATOR = '''\
 """The check and the benchmark of one MegaBench case, against a trusted benchmark.

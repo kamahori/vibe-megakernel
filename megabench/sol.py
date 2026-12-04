@@ -364,8 +364,39 @@ def _quant_prefill_work(case: Case) -> tuple[list[dict], list[dict], int]:
     return bytes_, flops, 0
 
 
+def _flux3_action_work(case: Case) -> tuple[list[dict], list[dict], int]:
+    """One FLUX 3 Action chunk: ``denoise_steps`` UniPC steps, two CFG passes each.
+
+    Every pass reads the whole 7B DiT once (it is far larger than any on-chip
+    memory, and the passes are sequential up to the CFG pair, which may share
+    one read), so the floor streams the weights once per step. Each pass runs
+    about 3.2k tokens through every block, so the step is compute-bound.
+    """
+    from .tasks.flux3_action import channels, step_flops, stream_tokens
+
+    p = case.params
+    d, mlp, streams = p["hidden"], p["mlp_hidden"], 5
+    block = 4 * d * d + 3 * mlp * d + 2 * p["head_dim"]
+    weights = ((streams * p["mode_depth"] + p["single_depth"]) * block + 2 * streams * 3 * d * d
+               + d * p["context_dim"] + sum(d * c for c in channels(case).values())
+               + d * (256 + d) + 2 * (2 * d * d) + d * (p["latent_channels"] + p["action_dim"]))
+    tokens = stream_tokens(case)
+    bytes_ = [
+        {"name": "dit_weights", "bytes": p["denoise_steps"] * weights * BF16_BYTES,
+         "detail": f"7B BF16 DiT read once per step ({p['denoise_steps']} steps; the CFG pair shares it)"},
+        {"name": "io", "bytes": (p["text_tokens"] + p["null_text_tokens"]) * p["context_dim"] * BF16_BYTES
+         + 2 * (tokens["video"] * p["latent_channels"] + p["chunk"] * p["action_dim"]) * FP32_BYTES
+         + tokens["video_cond"] * p["latent_channels"] * BF16_BYTES,
+         "detail": "text contexts, conditioning latent, noise and outputs"},
+    ]
+    work = step_flops(case)
+    flops = [{"name": name, "dtype": "bf16", "flops": value,
+              "detail": "two CFG passes per step"} for name, value in work.items()]
+    return bytes_, flops, 0
+
+
 WORK_MODELS = {"megamoe_layer": _megamoe_work, "vla_action_step": _pi05_work, "tts_frame_step": _csm_work,
-               "world_frame_step": _waypoint_work}
+               "world_frame_step": _waypoint_work, "wam_action_step": _flux3_action_work}
 
 
 def work_model(case: Case):

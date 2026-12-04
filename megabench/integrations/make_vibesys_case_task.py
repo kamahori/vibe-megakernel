@@ -101,7 +101,8 @@ def make_task(case_id: str, root: Path, benchmark_root: Path | None = None,
               "glm52_step": "frontier", "kimi_k3_step": "kimi",
               "glm53_flash_step": "glm53", "kimi_k3_layer": "kimi_layer",
               "tts_frame_step": "csm", "vla_action_step": "pi05",
-              "world_frame_step": "waypoint", "megamoe_layer": "megamoe"}[case.family]
+              "world_frame_step": "waypoint", "megamoe_layer": "megamoe",
+              "wam_action_step": "flux3_action"}[case.family]
     neuron = (
         f"This case runs on one AWS Trainium2 chip as {case.gpus} ranks, one per logical NeuronCore "
         "(device `neuron:<rank>`, torch-neuronx's native backend). Each rank receives its shard of "

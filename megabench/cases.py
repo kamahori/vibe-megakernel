@@ -377,6 +377,19 @@ CASES: tuple[Case, ...] = (
           "global_dilation": 8, "buttons": 256, "control_period": 3, "denoise_steps": 4},
          "world_model", "p2", ready=True, atol=0.003, rtol=0.003,
          note="Synthetic causal DiT frame: four denoise passes plus cache commit; verified on B200."),
+    # FLUX 3 Action DROID policy: one action chunk = 4 UniPC steps x 2 CFG passes of the 7B
+    # joint video/action DiT (flux-action DROID_INFERENCE_SETTINGS). 17x20 latent grid of the
+    # DROID camera composite; 8 predicted latent frames; 32 actions at 15 Hz.
+    Case("wam-chunk-step-flux3-action-7b-droid", "wam_action_step",
+         "black-forest-labs/flux-3-action-droid", "action_chunk",
+         {"batch": 1, "hidden": 3072, "heads": 24, "head_dim": 128, "mode_depth": 5,
+          "single_depth": 28, "mlp_hidden": 9216, "context_dim": 20480, "text_tokens": 80,
+          "null_text_tokens": 80, "latent_channels": 96, "latent_height": 17, "latent_width": 20,
+          "pred_frames": 8, "action_dim": 8, "chunk": 32, "fps": 15, "denoise_steps": 4,
+          "sampler_shift": 5, "video_guidance": 4, "action_guidance": 1, "action_scale": 2},
+         "world_action_model", "p2", ready=True, atol=0.003, rtol=0.003,
+         note="Synthetic text/latent fixture; timed 4-step UniPC chunk with two CFG passes per step "
+              "through the full 7B DiT; CPU-validated, GPU validation pending."),
     # DeepGEMM/FlashInfer MegaMoE geometry: the routed experts of one
     # DeepSeek-V4-Pro MoE layer, dispatch through combine, at large batch.
     *(Case(f"megamoe-layer-deepseek-v4-pro-ep8-t{tokens}", "megamoe_layer",
@@ -423,7 +436,7 @@ CASES += tuple(replace(case, id=f"{case.id}-trn2-tp4", backend="neuron", gpus=4,
 # The multimodal cases that run on one B200 in the CUDA campaign run on one logical
 # NeuronCore (24 GiB): one rank, unsharded inputs, the same single-device contract.
 TRN2_NC1_CASES = ("tts-frame-step-csm-1b-b1-s128", "vla-action-step-pi05-b1",
-                  "world-frame-step-waypoint15-1b-f128")
+                  "world-frame-step-waypoint15-1b-f128", "wam-chunk-step-flux3-action-7b-droid")
 TRN2_NC1_NOTE = ("One logical NeuronCore of a Trainium2 chip (LNC=2, 24 GiB), one rank; "
                  "graded against the single-device reference.")
 CASES += tuple(replace(case, id=f"{case.id}-trn2-nc1", backend="neuron", gpus=1, tp=1,
