@@ -865,7 +865,8 @@ def make_workspace(case_id: str, output: Path, *, agent: str = "vibesys",
         "the gap to a checked CUDA-event result where a traffic model is available. "
         + (f"The bandwidth here is {AMD_GPUS[gpu]['bandwidth_tb_s']:g} TB/s per "
            f"{AMD_GPUS[gpu]['name'].split()[-1]}. " if backend == "rocm" else
-           "The default bandwidth is 8 TB/s per B200. ") +
+           "Its HBM bandwidth is the peak of the GPU it runs on, named in its output "
+           "(8 TB/s per B200; with no GPU visible it assumes the B200). ") +
         "These commands load the trusted benchmark outside "
         "this workspace; final grading is run separately.\n"
         + ("\nThis shell has no GPU. Run each GPU command, including microbenchmarks and "
