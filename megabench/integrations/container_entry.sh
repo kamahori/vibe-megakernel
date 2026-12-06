@@ -140,12 +140,14 @@ def build(case):
     c = replace(select_cases("all", [case["id"]])[0], gpus=1, tp=1, backend="cuda")
     return lambda inputs: reference(c, inputs)
 PY
-        out=$(cd "$WS" && timeout 1500 python ".vibesys/tasks/$CASE/evaluate.py" accuracy \
-              --submission /tmp/reference_submission.py 2>&1 | tail -n 1)
+        # The task's own accuracy limit (slow-input cases need more than the default).
+        limit=$(sed -n '/^\[accuracy\]/,/^\[/s/^timeout_seconds = //p' "$WS/.vibesys/tasks/$CASE/vibesys.input.toml")
+        out=$(cd "$WS" && timeout "${limit:-1500}" python ".vibesys/tasks/$CASE/evaluate.py" accuracy \
+              --submission /tmp/reference_submission.py 2>/tmp/task_check.err | grep '^{' | tail -n 1)
         status=$(jq -r .status <<< "$out" 2>/dev/null)
         if [ -n "$status" ] && [ "$status" != null ] && [ "$status" != ok_provisional ]; then
             ok "task check runs: reference submission -> $status"
-        else bad "task check did not run as expected: $(cut -c1-400 <<< "$out")"; fi
+        else bad "task check did not run as expected: $(cut -c1-400 <<< "$out") $(tail -n 5 /tmp/task_check.err | tr '\n' ' ' | cut -c1-600)"; fi
         "$VIBESYS_CLI" daemon stop >/dev/null 2>&1
         HOME=$real_home
     fi

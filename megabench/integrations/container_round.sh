@@ -222,6 +222,9 @@ echo "agent exit $rc after ${elapsed}s"
 echo "$elapsed $rc" > "$RUN/state/round-$NUMBER.elapsed"
 $HARVEST harvest "$RUN" >/dev/null 2>> "$LOGS/harvest.err" || true
 # 124: the round's time ran out, so a later round resumes. Anything else ends the session.
+# 137 at the deadline is the same: `timeout --kill-after` killed an agent that did not stop
+# on SIGINT within the grace period (e.g. background shells still running).
+if [ "$rc" -eq 137 ] && [ "$elapsed" -ge "$AGENT_SECONDS" ]; then rc=124; fi
 if [ "$rc" -ne 124 ]; then
     echo "round $NUMBER, exit $rc after ${elapsed}s" > "$RUN/state/finished"
 fi
