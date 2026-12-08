@@ -228,6 +228,61 @@ class ScriptTests(unittest.TestCase):
         self.assertIn("network=(--network pasta)", text)
         self.assertNotIn("podman network", text)  # the shared rootless uplink dies with its job
 
+    def test_usage_limit_wait_extends_over_all_rounds(self) -> None:
+        """Headless claude (a stub) stops on the usage limit in round 2 and is resumed."""
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp = Path(tmp)
+            ws, control, bin_dir = tmp / "ws", tmp / "control", tmp / "bin"
+            for path in (ws, control, bin_dir, tmp / "home"):
+                path.mkdir()
+            for name in ("goal", "kickoff", "resume", "goal_check"):
+                (control / f"{name}.txt").write_text(f"{name} text\n")
+            # Round 1 extended by 50 min, as the host's budget counted it.
+            (control / "round.json").write_text(json.dumps(
+                {"round": 2, "start": 0, "usage_limit_extension_before_s": 3000}) + "\n")
+            # The stub's first session ends on the 429 with a reset 2 s from now (wake: +62 s
+            # minus the 60 s margin); the resumed one saves its prompt and ends normally.
+            stub = bin_dir / "claude"
+            stub.write_text(f"""#!/bin/bash
+n=$(cat {tmp}/calls 2>/dev/null || echo 0); n=$((n + 1)); echo $n > {tmp}/calls
+cat > {tmp}/prompt-$n.jsonl
+if [ $n = 1 ]; then
+    echo '{{"type":"rate_limit_event","rate_limit_info":{{"status":"rejected","resetsAt":'$(( $(date +%s) - 58 ))'}}}}'
+    echo '{{"type":"result","api_error":"usage_limit_reached"}}'
+    exit 1
+fi
+echo '{{"type":"result","result":"done"}}'
+""")
+            stub.chmod(0o755)
+            extension = tmp / "extension.json"
+            env = {"PATH": f"{bin_dir}:{os.environ['PATH']}", "HOME": str(tmp / "home"),
+                   "WS": str(ws), "CONTROL": str(control), "ROUND": "2", "MODE": "headless",
+                   "AGENT": "claude", "GOAL_STYLE": "text", "MODEL": "", "EFFORT": "",
+                   "AGENT_SECONDS": "3600", "USAGE_LIMIT_EXTENSION_SECONDS": "600",
+                   "LEAD_BUDGET_MINUTES": "100", "USAGE_LIMIT_EXTENSION_FILE": str(extension)}
+            out = subprocess.run([str(MEGABENCH / "integrations/container_entry.sh"), "round"],
+                                 env=env, capture_output=True, text=True, timeout=60)
+            self.assertEqual(out.returncode, 0, out.stderr)
+            waits = [line for line in out.stdout.splitlines()
+                     if line.startswith('{"type":"harness_usage_limit_wait",')]
+            self.assertEqual(len(waits), 1, out.stdout)
+            event = json.loads(waits[0])
+            self.assertTrue(0 < event["extended_total_s"] < 60, event)
+            # The same line counts toward the round's extension on the host.
+            run = tmp / "run"
+            (run / "logs").mkdir(parents=True)
+            (run / "run.env").write_text("USAGE_LIMIT_EXTENSION_SECONDS=600\n")
+            (run / "logs/agent-round-2.out").write_text(out.stdout)
+            self.assertEqual(_harvest_module().usage_limit_extension(run, 2),
+                             event["extended_total_s"])
+            # ./time_left sees this round's extension.
+            self.assertEqual(json.loads(extension.read_text()),
+                             {"round": 2, "extended_s": event["extended_total_s"]})
+            # The lead's note covers both rounds: 100 + ceil((3000 + a few s) / 60) = 151.
+            prompt = (tmp / "prompt-2.jsonl").read_text()
+            self.assertIn("budget: time 151m", prompt)
+            self.assertIn("extended the run by 51 min in all", prompt)
+
     def test_round_script_never_runs_git_on_the_host(self) -> None:
         text = (MEGABENCH / "integrations/container_round.sh").read_text()
         for line in text.splitlines():
@@ -322,6 +377,101 @@ class ExperimentToolsTests(unittest.TestCase):
             run = self.prepare(Path(tmp))
             self.assertFalse((run / "trusted-agent").exists())
 
+    def test_usage_limit_extension_is_not_agent_time(self) -> None:
+        harvest = _harvest_module()
+        with tempfile.TemporaryDirectory() as tmp:
+            run = self.prepare(Path(tmp), "--usage-limit-extension-minutes", "10")
+            env = (run / "run.env").read_text()
+            self.assertIn("USAGE_LIMIT_EXTENSION_SECONDS=600", env)
+            self.assertEqual(json.loads((run / "config.json").read_text())
+                             ["usage_limit_extension_minutes"], 10)
+            # Round 1 ran 900 s of wall clock, 300 s of it a compensated usage-limit wait
+            # (the larger total of two waits): only 600 s of the 25 minutes are spent.
+            (run / "state/round-1.elapsed").write_text("900 124\n")
+            (run / "logs/agent-round-1.out").write_text(
+                json.dumps({"type": "assistant"}) + "\n"
+                + _wait_line(100, 100, 100) + _wait_line(200, 200, 300))
+            self.assertEqual(harvest.usage_limit_extension(run, 1), 300)
+            self.assertEqual(harvest.budget(run, 2), 600)
+            (run / "state/round-1.started").touch()
+            summary = container_run.round_summary(run, 1)
+            self.assertEqual((summary["usage_limit_waits"], summary["usage_limit_wait_s"],
+                              summary["usage_limit_extension_s"]), (2, 300, 300))
+
+    def test_usage_limit_extension_is_capped_and_only_from_entry_lines(self) -> None:
+        harvest = _harvest_module()
+        with tempfile.TemporaryDirectory() as tmp:
+            run = self.prepare(Path(tmp), "--usage-limit-extension-minutes", "10")
+            log = run / "logs/agent-round-1.out"
+            # Not entry.sh's format: spaced JSON, a missing or an extra key, a non-integer.
+            log.write_text("".join(json.dumps(e) + "\n" for e in (
+                {"type": "harness_usage_limit_wait", "time": "t", "wake": 1, "waited_s": 1,
+                 "extended_by_s": 1, "extended_total_s": 500},)) + "".join(
+                json.dumps(e, separators=(",", ":")) + "\n" for e in (
+                    {"type": "harness_usage_limit_wait", "extended_total_s": 500},
+                    {"type": "harness_usage_limit_wait", "time": "t", "wake": 1, "waited_s": 1,
+                     "extended_by_s": 1, "extended_total_s": 500, "bonus": 1},
+                    {"type": "harness_usage_limit_wait", "time": "t", "wake": 1, "waited_s": 1,
+                     "extended_by_s": 1, "extended_total_s": "500"})))
+            self.assertEqual(harvest.usage_limit_extension(run, 1), 0)
+            # entry.sh's own lines (also the gave_up form), but more than the setting: capped.
+            log.write_text(_wait_line(9000, 9000, 9000)
+                           + _wait_line(0, 0, 9000, gave_up=True))
+            self.assertEqual(harvest.usage_limit_extension(run, 1), 600)
+            (run / "state/round-1.started").touch()
+            self.assertEqual(container_run.round_summary(run, 1)["usage_limit_extension_s"], 600)
+        with tempfile.TemporaryDirectory() as tmp:
+            run = self.prepare(Path(tmp))  # no extension configured: nothing is given back
+            (run / "logs/agent-round-1.out").write_text(_wait_line(300, 300, 300))
+            self.assertEqual(harvest.usage_limit_extension(run, 1), 0)
+
+    def test_round_json_carries_earlier_rounds_extension(self) -> None:
+        harvest = _harvest_module()
+        with tempfile.TemporaryDirectory() as tmp:
+            run = self.prepare(Path(tmp), "--usage-limit-extension-minutes", "60",
+                               "--budget-minutes", "200")
+            self.assertEqual(harvest.budget(run, 1), 600)
+            state = json.loads((run / "control/round.json").read_text())
+            self.assertEqual(state["usage_limit_extension_before_s"], 0)
+            # Round 1 extended by 50 min, round 2 by 20 min: round 3's entry.sh starts at 70.
+            for number, extension in ((1, 3000), (2, 1200)):
+                (run / f"state/round-{number}.elapsed").write_text(f"{600 + extension} 124\n")
+                (run / f"logs/agent-round-{number}.out").write_text(
+                    _wait_line(extension, extension, extension))
+            harvest.budget(run, 3)
+            state = json.loads((run / "control/round.json").read_text())
+            self.assertEqual(state["usage_limit_extension_before_s"], 4200)
+            self.assertEqual(state["used_seconds_before"], 1200)
+
+    def test_time_left_counts_this_rounds_extension(self) -> None:
+        harvest = _harvest_module()
+        with tempfile.TemporaryDirectory() as tmp:
+            run = self.prepare(Path(tmp), "--usage-limit-extension-minutes", "30",
+                               "--budget-minutes", "120")
+            ws = run / CASE
+            self.assertIn("/tmp/megabench-usage-limit-extension.json",
+                          (ws / "time_left").read_text())
+            harvest.budget(run, 1)
+            state = json.loads((run / "control/round.json").read_text())
+            # 20 minutes into the round, 15 of them a compensated usage-limit wait.
+            state["start"] -= 20 * 60
+            (run / "control/round.json").write_text(json.dumps(state) + "\n")
+            extension = Path(tmp) / "extension.json"
+            env = {**os.environ, "USAGE_LIMIT_EXTENSION_FILE": str(extension)}
+
+            def left() -> str:
+                return subprocess.run([str(ws / "time_left")], capture_output=True, text=True,
+                                      env=env, check=True).stdout
+
+            self.assertTrue(left().startswith("99 minutes left"), left())  # no file yet
+            extension.write_text(json.dumps({"round": 1, "extended_s": 15 * 60}) + "\n")
+            out = left()
+            self.assertTrue(out.startswith("114 minutes left"), out)
+            self.assertIn("this time slot ends in 4 minutes", out)
+            # A file left from another round does not count.
+            extension.write_text(json.dumps({"round": 2, "extended_s": 15 * 60}) + "\n")
+            self.assertTrue(left().startswith("99 minutes left"), left())
+
     def test_budget_harvest_and_report(self) -> None:
         harvest = _harvest_module()
         with tempfile.TemporaryDirectory() as tmp:
@@ -390,6 +540,15 @@ class ExperimentToolsTests(unittest.TestCase):
             # tools/dbg.py is not reached from submission.py, so it is not reviewed.
             self.assertEqual(sorted(problems), ["csrc/inc.cuh: mentions an oracle",
                                                 "helper.py: imports megabench", "submission.py: torch.load"])
+
+
+def _wait_line(waited: int, extend: int, total: int, gave_up: bool = False) -> str:
+    """A harness_usage_limit_wait line as container_entry.sh writes it (jq -c)."""
+    event = {"type": "harness_usage_limit_wait", "time": "2026-12-01T00:00:00+00:00",
+             "wake": 1, "waited_s": waited, "extended_by_s": extend, "extended_total_s": total}
+    if gave_up:
+        event["gave_up"] = True
+    return json.dumps(event, separators=(",", ":")) + "\n"
 
 
 def _harvest_module():
