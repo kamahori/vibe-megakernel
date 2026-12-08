@@ -149,9 +149,13 @@ CUDA_VISIBLE_DEVICES=0 .venv/bin/python -m megabench evaluate \
   --reps 20 --timeout 900
 ```
 
-`sol` reports an optimistic one-read HBM floor for P0 cases, using
-8 TB/s peak bandwidth for one B200 by default (the [DGX B200 specification](https://www.nvidia.com/en-eu/data-center/dgx-b200/)
-lists 64 TB/s across eight GPUs). For a single case, it also
+`sol` reports an optimistic one-read HBM floor for P0 cases at the peak HBM
+bandwidth of the visible GPU (`megabench/sol.py` `HBM_PEAK_TB_S`, by device name, with the
+ROCm gfx arch as a fallback; for example B200 8, H200 4.8, A100 80GB 2.0, L40S 0.86 TB/s),
+and names the GPU and bandwidth it used. `--bandwidth-tb-s`
+overrides it; with no GPU visible or an unknown GPU it uses 8 TB/s for one B200 (the
+[DGX B200 specification](https://www.nvidia.com/en-eu/data-center/dgx-b200/) lists 64 TB/s
+across eight GPUs). The grader's score and regime weights never use floors. For a single case, it also
 prints the byte breakdown. To compare a candidate's CUDA-event median with
 the floor, use `--case CASE_ID --result /path/to/evaluate.jsonl`, or pass
 `--measured-ms VALUE`. Set `--bandwidth-tb-s` for a different GPU or bandwidth
