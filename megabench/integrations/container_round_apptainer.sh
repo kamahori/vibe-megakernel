@@ -13,6 +13,7 @@
 # node through --rocm. The agent shares the node's network (NET_MODE=open); grading, commits
 # and exports run with `--net --network none`.
 set -euo pipefail
+ROUND_BEGAN=$(date +%s)
 RUN=$1
 ACTION=$2
 NUMBER=${3:-0}
@@ -34,8 +35,18 @@ HARVEST="/usr/bin/python3 $RUN/control/harvest.py"
 GPU_FLAGS=(${APPTAINER_GPU_FLAGS:---rocm})
 CRED_COPY=$RUN/home/.claude/.credentials.json
 
+STARTED=0
 cleanup() {
+    local status=$?
     for pid in "${HELPER_PIDS[@]}"; do kill "$pid" 2>/dev/null; done
+    # A round that ends before the normal path wrote round-N.elapsed (preempted, time limit,
+    # a failed step under set -e) still counts the agent time it used, from the agent's start
+    # (harvest.py agent-start), so that the campaign does not resume it with a full budget.
+    if [ "$STARTED" = 1 ] && [ ! -e "$RUN/state/round-$NUMBER.elapsed" ]; then
+        echo "round $NUMBER interrupted (exit $status): agent time $($HARVEST interrupted \
+            "$RUN" "$NUMBER" "$status" 2>> "$LOGS/harvest.err")"
+        $HARVEST harvest "$RUN" >/dev/null 2>> "$LOGS/harvest.err" || true
+    fi
     rm -f "$CRED_COPY"
     rm -rf "$SCRATCH"
     # A campaign (container_campaign.py) submits its next job when this one ends, however.
@@ -180,7 +191,12 @@ if [ "$seconds" -le 0 ]; then
     exit 0
 fi
 AGENT_SECONDS=$seconds
+# The job's --time is setup + agent + grading minutes (container_run.py). The agent's deadline
+# is at most ROUND_BEGAN + SETUP_SECONDS + AGENT_SECONDS, so a setup that runs past its
+# allowance takes from the agent's slot, never from grading (container_entry.sh).
+SETUP_SECONDS=${SETUP_SECONDS:-300}
 touch "$RUN/state/round-$NUMBER.started"
+STARTED=1
 # Host-side helpers: keep the sources of every passing check, sample the GPUs once a second.
 ( while sleep 5; do $HARVEST harvest "$RUN" >/dev/null 2>> "$LOGS/harvest.err"; done ) &
 HELPER_PIDS+=($!)
@@ -222,10 +238,9 @@ PY
         exit 2 ;;
 esac
 
-start=$(date +%s)
 set +e
 # Each output line's arrival time goes to .times (line i of .out <-> line i of .times).
-ct agent "${common[@]}" --env-file "$(agent_env)" --env ROUND="$NUMBER" -- \
+ct agent "${common[@]}" --env-file "$(agent_env SETUP_SECONDS ROUND_BEGAN)" --env ROUND="$NUMBER" -- \
     "$RUN/control/entry.sh" round 2> "$LOGS/agent-round-$NUMBER.err" \
     | /usr/bin/python3 -u -c 'import sys, time
 out, times = open(sys.argv[1], "a"), open(sys.argv[2], "a")
@@ -235,11 +250,13 @@ for line in sys.stdin:
 rc=${PIPESTATUS[0]}
 set -e
 rm -f "$CRED_COPY"
-elapsed=$(( $(date +%s) - start ))
-echo "agent exit $rc after ${elapsed}s"
+# Agent time runs from the agent's start (after the VibeSys setup), not from the job's start.
+start=$($HARVEST agent-start "$RUN" "$NUMBER" 2>> "$LOGS/harvest.err" || echo 0)
+if [ "${start:-0}" -gt 0 ]; then elapsed=$(( $(date +%s) - start )); else elapsed=0; start=$(date +%s); fi
+echo "agent exit $rc after ${elapsed}s (setup took $(( start - ROUND_BEGAN ))s of the job)"
 # A usage limit of the agent's account stopped it: only the time until the first refusal counts,
 # and a later round resumes the session once the limit lifts (container_campaign.py waits).
-limited=$($HARVEST limit "$RUN" "$NUMBER" 2>> "$LOGS/harvest.err" || true)
+limited=$($HARVEST limit "$RUN" "$NUMBER" "$rc" 2>> "$LOGS/harvest.err" || true)
 if [ -n "$limited" ]; then
     read -r resets kind hit <<< "$limited"
     counted=$(( hit - start ))
@@ -250,11 +267,12 @@ if [ -n "$limited" ]; then
 fi
 echo "$elapsed $rc" > "$RUN/state/round-$NUMBER.elapsed"
 $HARVEST harvest "$RUN" >/dev/null 2>> "$LOGS/harvest.err" || true
-# 124: the round's time ran out, so a later round resumes; so does a usage limit, and a failed
-# setup (exit 5, e.g. a GitHub clone that stalled). Anything else ends the session.
+# 124: the round's time ran out, so a later round resumes; so does a usage limit (75 from
+# container_entry.sh, or found by harvest.py limit), and a failed setup (exit 5, e.g. a GitHub
+# clone that stalled). Anything else ends the session.
 if [ "$rc" -eq 5 ] && [ -z "$limited" ]; then
     touch "$RUN/state/round-$NUMBER.setup-failed"
-elif [ "$rc" -ne 124 ] && [ -z "$limited" ]; then
+elif [ "$rc" -ne 124 ] && [ "$rc" -ne 75 ] && [ -z "$limited" ]; then
     echo "round $NUMBER, exit $rc after ${elapsed}s" > "$RUN/state/finished"
 fi
 if [ "$elapsed" -lt 600 ] && { [ -n "$limited" ] || [ "$rc" -eq 5 ]; }; then

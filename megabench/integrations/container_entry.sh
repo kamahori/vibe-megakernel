@@ -20,6 +20,25 @@ if [ -n "${EGRESS_SOCKET:-}" ]; then
     done
 fi
 
+# The round's time: the job's --time is setup + agent + grading minutes. ROUND_BEGAN is when the
+# job started (container_round_apptainer.sh), SETUP_SECONDS its setup allowance. The VibeSys
+# setup must end while at least 15 minutes of the agent's slot are left, and the agent's deadline
+# is at most ROUND_BEGAN + SETUP_SECONDS + AGENT_SECONDS: a slow setup (GitHub clones that stall
+# and are retried) shortens the agent's slot instead of running into the grading time.
+NOW=$(date +%s)
+ROUND_BEGAN=${ROUND_BEGAN:-$NOW}
+SETUP_SECONDS=${SETUP_SECONDS:-300}
+AGENT_SECONDS=${AGENT_SECONDS:-0}
+ROUND_END=$(( ROUND_BEGAN + SETUP_SECONDS + AGENT_SECONDS ))
+SETUP_DEADLINE=$(( ROUND_END - 900 ))
+[ "$SETUP_DEADLINE" -lt $(( NOW + 300 )) ] && SETUP_DEADLINE=$(( NOW + 300 ))
+# bounded COMMAND...: COMMAND, killed when the setup's deadline passes.
+bounded() {
+    local left=$(( SETUP_DEADLINE - $(date +%s) ))
+    if [ "$left" -le 0 ]; then echo "setup: past its deadline; not running $1" >&2; return 1; fi
+    timeout --kill-after=10 "$left" "$@"
+}
+
 # The VibeSys plugins and vibesys-cli, installed into $HOME (RUN/home) from GitHub; prints
 # what it installed. Each step is skipped when already done, so a later round reuses them.
 vibesys_setup() {
@@ -28,20 +47,22 @@ vibesys_setup() {
         # GitHub clones here sometimes stall; retry before giving up.
         local attempt
         for attempt in 1 2 3; do
-            claude plugin marketplace add "$VIBESYS_PLUGIN_SOURCE" && break
+            bounded claude plugin marketplace add "$VIBESYS_PLUGIN_SOURCE" && break
             [ "$attempt" = 3 ] && return 1
-            rm -rf "$HOME/.claude/plugins/marketplaces/"temp_git_* 2>/dev/null; sleep $((attempt * 30))
+            rm -rf "$HOME/.claude/plugins/marketplaces/"temp_git_* 2>/dev/null
+            [ $(( SETUP_DEADLINE - $(date +%s) )) -gt $(( attempt * 30 )) ] || return 1
+            sleep $((attempt * 30))
         done
     fi
-    claude plugin install vibesys@vibesys || return 1
-    claude plugin install "$KERNELS_PLUGIN@vibesys" || return 1
+    bounded claude plugin install vibesys@vibesys || return 1
+    bounded claude plugin install "$KERNELS_PLUGIN@vibesys" || return 1
     if [ ! -x "$VIBESYS_CLI" ] && [ -x "${CONTROL:-/nonexistent}/vibesys-cli" ]; then
         # A build from the plugin's branch (prepare --vibesys-cli-binary), not a release.
         mkdir -p "$HOME/.local/bin" && cp "$CONTROL/vibesys-cli" "$VIBESYS_CLI" || return 1
     fi
     if [ ! -x "$VIBESYS_CLI" ]; then
-        curl -fsSL https://raw.githubusercontent.com/uw-syfi/vibesys/main/cli/install.sh \
-            | VIBESYS_CLI_VERSION="$VIBESYS_CLI_VERSION" VIBESYS_CLI_INSTALL_DIR="$HOME/.local/bin" sh \
+        bounded env VIBESYS_CLI_VERSION="$VIBESYS_CLI_VERSION" VIBESYS_CLI_INSTALL_DIR="$HOME/.local/bin" \
+            bash -o pipefail -c 'curl -fsSL https://raw.githubusercontent.com/uw-syfi/vibesys/main/cli/install.sh | sh' \
             || return 1
     fi
     echo "vibesys plugin $(git -C "$HOME/.claude/plugins/marketplaces/vibesys" rev-parse HEAD) ($VIBESYS_PLUGIN_SOURCE); $("$VIBESYS_CLI" --version)"
@@ -187,6 +208,20 @@ if [ -n "${VIBESYS_PLUGIN_SOURCE:-}" ]; then
     # Before the agent's clock starts; its output goes to stderr, not the agent's JSON stream.
     vibesys_setup >&2 || { echo "vibesys setup failed" >&2; exit 5; }
 fi
+# The agent's clock starts here. The host times this line (RUN/logs/agent-round-N.times) and
+# counts the round's agent time from it (container_harvest.py agent-start), also when the job
+# is killed before the round ends.
+NOW=$(date +%s)
+if [ $(( NOW + AGENT_SECONDS )) -gt "$ROUND_END" ]; then
+    echo "setup ran $(( NOW - ROUND_BEGAN - SETUP_SECONDS ))s past its allowance; the agent's slot shrinks to $(( ROUND_END - NOW ))s" >&2
+    AGENT_SECONDS=$(( ROUND_END - NOW ))
+fi
+if [ "$AGENT_SECONDS" -le 60 ]; then
+    echo "no agent time left in this round after setup" >&2
+    exit 5
+fi
+jq -cn --arg t "$(date -Is)" --argjson s "$AGENT_SECONDS" \
+    '{type: "harness_agent_start", time: $t, agent_seconds: $s}'
 
 goal=$(<"$CONTROL/goal.txt")
 kickoff=$(<"$CONTROL/kickoff.txt")
@@ -298,9 +333,12 @@ if [ "$MODE" = headless ]; then
                 echo "access token has expired or was refused" >&2
                 exit 5
             fi
+            # Stopped on a usage limit of the account (its last rate_limit_event is a
+            # rejection): 75, whatever claude's own exit status, so a later round resumes once
+            # the limit lifts (container_round_apptainer.sh, harvest.py limit).
+            jq -se 'map(select(.type == "rate_limit_event")) | last
+                    | .rate_limit_info.status == "rejected"' "$last" >/dev/null 2>&1 && exit 75
             [ "$GOAL_STYLE" = command ] && [ "$rc" -eq 0 ] || exit "$rc"
-            jq -e 'select(.type == "rate_limit_event" and .rate_limit_info.status == "rejected")' \
-                "$last" >/dev/null 2>&1 && exit 75
             # Near the end of this round: let a later round resume (124). The campaign ends the
             # run when its whole budget is spent, not when one round's time is.
             [ $(( deadline - $(date +%s) )) -gt 900 ] || exit 124

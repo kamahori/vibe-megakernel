@@ -11,6 +11,11 @@ until its agent budget is spent or the agent ends its session, and then the queu
 Rounds stopped by a usage limit of the agent's account (RUN/state/round-N.limited, from
 container_round_apptainer.sh) count only their time until the refusal; the next round is
 submitted with sbatch --begin at the moment the limit lifts, so no node is held while waiting.
+A round whose job was killed (preempted, time limit, node failure) counts the agent time it
+used (container_harvest.round_seconds), so it is not resumed with a full budget. A round whose
+jobs end before it starts (no RUN/state/round-N.started) QUEUE.max-start-failures times in a row
+(default 3) is not submitted again: the run is reported as skipped (RUN/state/round-N.start-failed;
+remove it and RUN/state/round-N.submitted to try again).
 Touch QUEUE.stop to stop submitting.
 """
 
@@ -19,10 +24,16 @@ from __future__ import annotations
 import argparse
 import fcntl
 import json
+import re
 import subprocess
 import sys
 import time
 from pathlib import Path
+
+try:
+    from . import container_harvest as harvest
+except ImportError:  # run as a script (RUN/round.sh runs it by path)
+    import container_harvest as harvest  # type: ignore[no-redef]
 
 HERE = Path(__file__).resolve().parent
 # Wait this long after a limit's reset time before starting again.
@@ -31,6 +42,8 @@ RESET_MARGIN = 180
 # 10 minutes of work each, is skipped: something is wrong that waiting does not fix.
 MAX_SETUP_FAILURES = 3
 MAX_IDLE_LIMITED = 5
+# Jobs of one round that end before the round starts (QUEUE.max-start-failures overrides it).
+MAX_START_FAILURES = 3
 
 
 def log(message: str) -> None:
@@ -75,13 +88,26 @@ def rounds(run: Path) -> list[dict]:
         state = run / "state"
         elapsed = state / f"round-{n}.elapsed"
         limited = state / f"round-{n}.limited"
-        seconds, rc = (elapsed.read_text().split() + ["", ""])[:2] if elapsed.is_file() else ("", "")
+        rc = (elapsed.read_text().split() + ["", ""])[1] if elapsed.is_file() else ""
+        # A round without round-N.elapsed is running, or its job died with no trap (a node
+        # failure): round_seconds counts its agent time from its output.
         out.append({
-            "n": n, "seconds": int(seconds) if seconds else None, "rc": rc,
+            "n": n, "seconds": harvest.round_seconds(run, n), "rc": rc,
             "limited": limited.read_text().split() if limited.is_file() else None,
             "setup_failed": (state / f"round-{n}.setup-failed").exists()
                             and not login_expired(run, n)})
     return out
+
+
+def submitted_jobs(run: Path, n: int) -> list[str]:
+    """The jobs submitted for round n (RUN/state/round-N.submitted, one per line)."""
+    path = run / "state" / f"round-{n}.submitted"
+    return path.read_text().split() if path.is_file() else []
+
+
+def max_start_failures(queue: Path) -> int:
+    path = Path(f"{queue}.max-start-failures")
+    return int(path.read_text().strip()) if path.is_file() else MAX_START_FAILURES
 
 
 def standing(run: Path) -> tuple[bool, str]:
@@ -89,6 +115,9 @@ def standing(run: Path) -> tuple[bool, str]:
     if not (run / "config.json").is_file():
         return True, "not prepared"
     rs = rounds(run)
+    failed = run / "state" / f"round-{len(rs) + 1}.start-failed"
+    if failed.is_file():
+        return True, f"skipped: {failed.read_text().strip()}"
     used = sum(r["seconds"] or 0 for r in rs)
     budget = int(env(run).get("BUDGET_SECONDS", "0"))
     finished = run / "state/finished"
@@ -184,6 +213,16 @@ def next_round(args: argparse.Namespace) -> int:
             left += 1
             if run.resolve() in busy or len(busy) >= limit:
                 continue
+            # The run has no job, so each job submitted for its next round ended before the
+            # round started (the job failed before RUN/state/round-N.started).
+            n = len(rounds(run)) + 1
+            jobs = submitted_jobs(run, n)
+            if len(jobs) >= max_start_failures(queue):
+                why = f"round {n}: {len(jobs)} job(s) ended before it started ({' '.join(jobs)})"
+                (run / "state" / f"round-{n}.start-failed").write_text(why + "\n")
+                log(f"{run.name}: {why}; not submitting it again")
+                left -= 1
+                continue
             begin = lifts_at(queue)
             expires = host_login_expires(run)
             if expires and expires < time.time() + 600:
@@ -203,6 +242,10 @@ def next_round(args: argparse.Namespace) -> int:
             if out.returncode:
                 rc = out.returncode
                 continue
+            job = re.search(r"job (\d+)", out.stdout)
+            (run / "state").mkdir(exist_ok=True)
+            with (run / "state" / f"round-{n}.submitted").open("a") as record:
+                record.write(f"{job.group(1) if job else 'unknown'}\n")
             busy[run.resolve()] = "submitted"
             submitted += 1
         if not left:

@@ -9,6 +9,7 @@ import os
 import shlex
 import subprocess
 import tempfile
+import time
 import tomllib
 import unittest
 from pathlib import Path
@@ -208,7 +209,7 @@ class PrepareTests(unittest.TestCase):
 
 class ScriptTests(unittest.TestCase):
     def test_shell_scripts_parse(self) -> None:
-        for name in ("container_round.sh", "container_entry.sh"):
+        for name in ("container_round.sh", "container_entry.sh", "container_round_apptainer.sh"):
             path = MEGABENCH / "integrations" / name
             subprocess.run(["bash", "-n", str(path)], check=True)
             self.assertTrue(os.access(path, os.X_OK), name)
@@ -453,3 +454,153 @@ class BareVibesysTests(unittest.TestCase):
                                     "claude-oauth-token", "--case", CASE, "--run-dir",
                                     str(tmp / "run"), "--image", "i", "--credential-file", str(key),
                                     "--vibesys-plugin", "https://example.invalid/v.git"])
+
+
+def _fake_run(tmp: Path, budget: int = 3600, slot: int = 1800) -> Path:
+    """A minimal run directory for the harvester and the campaign driver (no prepare)."""
+    run = tmp / "run"
+    for sub in ("state", "logs", "control"):
+        (run / sub).mkdir(parents=True)
+    (run / "config.json").write_text("{}\n")
+    (run / "run.env").write_text(f"BUDGET_SECONDS={budget}\nAGENT_SECONDS={slot}\n")
+    return run
+
+
+def _agent_output(run: Path, n: int, lines: list[tuple[float, dict]]) -> None:
+    """Round n's agent output as container_round_apptainer.sh records it (.out and .times)."""
+    (run / f"logs/agent-round-{n}.out").write_text("".join(json.dumps(r) + "\n" for _, r in lines))
+    (run / f"logs/agent-round-{n}.times").write_text("".join(f"{t:.3f}\n" for t, _ in lines))
+
+
+class InterruptedRoundTests(unittest.TestCase):
+    """A round killed before it wrote round-N.elapsed still counts the agent time it used."""
+
+    def test_agent_time_runs_from_the_agent_start_marker(self) -> None:
+        harvest = _harvest_module()
+        with tempfile.TemporaryDirectory() as tmp:
+            run = _fake_run(Path(tmp))
+            self.assertEqual(harvest.agent_start(run, 1), 0)
+            now = time.time()
+            # The setup took 20 minutes before the marker; it is not agent time.
+            _agent_output(run, 1, [(now - 600, {"type": "harness_agent_start", "agent_seconds": 1800}),
+                                   (now - 300, {"type": "assistant", "message": {}})])
+            self.assertEqual(harvest.agent_start(run, 1), int(now - 600))
+            (run / "state/round-1.started").touch()
+            # A node failure (no trap ran): the span from the marker to the last output line.
+            self.assertEqual(harvest.round_seconds(run, 1), 300)
+            # A trap (preemption, time limit): until now, without the setup.
+            out = harvest.interrupted(run, 1, 143)
+            seconds, status = (int(x) for x in out.split())
+            self.assertEqual(status, 143)
+            self.assertTrue(598 <= seconds <= 605, seconds)
+            self.assertEqual((run / "state/round-1.elapsed").read_text().split(), out.split())
+            self.assertFalse((run / "state/round-1.setup-failed").exists())
+            # Written once: a second call (the normal path already wrote it) changes nothing.
+            self.assertEqual(harvest.interrupted(run, 1, 1), out)
+            # The next round's budget excludes what round 1 used.
+            self.assertEqual(harvest.budget(run, 2), 1800)
+            self.assertEqual(json.loads((run / "control/round.json").read_text())["used_seconds_before"],
+                             seconds)
+
+    def test_budget_counts_a_round_that_died_without_elapsed(self) -> None:
+        harvest = _harvest_module()
+        with tempfile.TemporaryDirectory() as tmp:
+            run = _fake_run(Path(tmp), budget=3600, slot=3600)
+            now = time.time()
+            (run / "state/round-1.started").touch()
+            _agent_output(run, 1, [(now - 3000, {"type": "harness_agent_start"}),
+                                   (now - 1000, {"type": "result"})])
+            self.assertEqual(harvest.budget(run, 2), 1600)
+            from ..integrations import container_campaign as campaign
+            self.assertEqual(campaign.rounds(run)[0]["seconds"], 2000)
+
+    def test_a_round_killed_in_setup_counts_nothing_and_a_failure_counts_as_setup(self) -> None:
+        harvest = _harvest_module()
+        with tempfile.TemporaryDirectory() as tmp:
+            run = _fake_run(Path(tmp))
+            (run / "state/round-1.started").touch()
+            self.assertEqual(harvest.interrupted(run, 1, 143), "0 143")
+            self.assertFalse((run / "state/round-1.setup-failed").exists())
+            (run / "state/round-2.started").touch()
+            self.assertEqual(harvest.interrupted(run, 2, 1), "0 1")
+            self.assertTrue((run / "state/round-2.setup-failed").exists())
+
+    def test_limit_ignores_a_rejection_when_the_round_ran_out_its_time(self) -> None:
+        harvest = _harvest_module()
+        with tempfile.TemporaryDirectory() as tmp:
+            run = _fake_run(Path(tmp))
+            now = time.time()
+            reject = {"type": "rate_limit_event",
+                      "rate_limit_info": {"status": "rejected", "resetsAt": int(now) + 3600,
+                                          "rateLimitType": "five_hour"}}
+            _agent_output(run, 1, [(now - 100, reject)])
+            self.assertEqual(harvest.limit(run, 1, 124), "")
+            self.assertTrue(harvest.limit(run, 1, 75).startswith(f"{int(now) + 3600} five_hour"))
+            self.assertTrue(harvest.limit(run, 1).startswith(f"{int(now) + 3600} five_hour"))
+
+    def test_round_script_writes_elapsed_on_the_trap_path(self) -> None:
+        text = (MEGABENCH / "integrations/container_round_apptainer.sh").read_text()
+        cleanup = text[text.index("cleanup() {"):text.index("trap cleanup EXIT")]
+        self.assertIn("$HARVEST interrupted", cleanup)
+        self.assertIn("agent-start", text)
+        entry = (MEGABENCH / "integrations/container_entry.sh").read_text()
+        self.assertIn("harness_agent_start", entry)
+        # The marker comes after the VibeSys setup, so setup time is not agent time.
+        self.assertLess(entry.index("vibesys_setup >&2"), entry.index("'{type: \"harness_agent_start\""))
+
+
+class CampaignStartFailureTests(unittest.TestCase):
+    """A round whose jobs keep ending before it starts is not resubmitted forever."""
+
+    def run_next(self, queue: Path, submit_rc: int = 0) -> list[list[str]]:
+        from unittest import mock
+        from ..integrations import container_campaign as campaign
+        calls: list[list[str]] = []
+        job = [1000]
+
+        def fake_run(command, **kwargs):
+            calls.append(command)
+            job[0] += 1
+            return subprocess.CompletedProcess(command, submit_rc,
+                                               stdout=f"submitted rounds 1: job {job[0]}\n", stderr="")
+
+        with mock.patch.object(campaign, "our_jobs", return_value={}), \
+                mock.patch.object(campaign, "host_login_expires", return_value=0), \
+                mock.patch.object(campaign.subprocess, "run", side_effect=fake_run):
+            campaign.main(["next", str(queue)])
+        return calls
+
+    def test_cap_on_jobs_that_end_before_the_round_starts(self) -> None:
+        from ..integrations import container_campaign as campaign
+        with tempfile.TemporaryDirectory() as tmp:
+            run = _fake_run(Path(tmp))
+            queue = Path(tmp) / "queue.txt"
+            queue.write_text(f"{run}\n")
+            Path(f"{queue}.max-start-failures").write_text("2\n")
+            # Two submissions of round 1 whose jobs died before round-1.started.
+            self.assertEqual(len(self.run_next(queue)), 1)
+            self.assertEqual(len(self.run_next(queue)), 1)
+            self.assertEqual(campaign.submitted_jobs(run, 1), ["1001", "1001"])
+            self.assertFalse(campaign.standing(run)[0])
+            # The third time: no submission, and the run is reported as skipped.
+            self.assertEqual(self.run_next(queue), [])
+            done, why = campaign.standing(run)
+            self.assertTrue(done)
+            self.assertIn("round 1: 2 job(s) ended before it started", why)
+            self.assertTrue((run / "state/round-1.start-failed").exists())
+
+    def test_a_round_that_started_resets_the_count(self) -> None:
+        from ..integrations import container_campaign as campaign
+        with tempfile.TemporaryDirectory() as tmp:
+            run = _fake_run(Path(tmp))
+            queue = Path(tmp) / "queue.txt"
+            queue.write_text(f"{run}\n")
+            Path(f"{queue}.max-start-failures").write_text("1\n")
+            self.assertEqual(len(self.run_next(queue)), 1)
+            # Round 1 started (and was killed after a while): round 2 has no failed jobs yet.
+            (run / "state/round-1.started").touch()
+            (run / "state/round-1.elapsed").write_text("600 143\n")
+            self.assertEqual(len(self.run_next(queue)), 1)
+            self.assertEqual(campaign.submitted_jobs(run, 2), ["1001"])
+            self.assertEqual(self.run_next(queue), [])
+            self.assertTrue(campaign.standing(run)[0])

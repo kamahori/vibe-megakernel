@@ -637,6 +637,7 @@ def prepare(args: argparse.Namespace) -> int:
         "account": args.account, "qos": args.qos,
         "partition": args.partition, "rounds": args.rounds,
         "agent_minutes": args.agent_minutes, "grade_minutes": args.grade_minutes,
+        "setup_minutes": args.setup_minutes,
         "idle_minutes": args.idle_minutes, "allow_hosts": allow, "method": method,
         "session_id": f"{method}-{args.case}-{run.name}", "credential_kind": args.credential_kind,
         "credential_file": str(credential), "grade_reps": args.grade_reps,
@@ -657,7 +658,7 @@ def prepare(args: argparse.Namespace) -> int:
         "IMAGE": args.image, "AGENT": args.agent, "MODEL": model or "",
         "EFFORT": args.effort or "", "MODE": args.mode, "GOAL_STYLE": args.goal_style,
         "AGENT_SECONDS": args.agent_minutes * 60, "IDLE_SECONDS": args.idle_minutes * 60,
-        "BUDGET_SECONDS": budget * 60,
+        "BUDGET_SECONDS": budget * 60, "SETUP_SECONDS": args.setup_minutes * 60,
         "ALLOW_HOSTS": " ".join(allow), "CREDENTIAL_KIND": args.credential_kind,
         "CREDENTIAL_ENV": CREDENTIAL_ENV[args.credential_kind] or "",
         "CREDENTIAL_FILE": credential, "METHOD": method, "SESSION_ID": config["session_id"],
@@ -841,7 +842,8 @@ def submit(args: argparse.Namespace) -> int:
     run = args.run_dir.resolve()
     config = _load(run)
     rounds = args.rounds or config["rounds"]
-    seconds = (config["agent_minutes"] + config["grade_minutes"]) * 60 + args.setup_minutes * 60
+    setup = args.setup_minutes if args.setup_minutes is not None else config.get("setup_minutes", 5)
+    seconds = (config["agent_minutes"] + config["grade_minutes"] + setup) * 60
     partition = args.partition or config["partition"]
     done = sorted((run / "state").glob("round-*.started"))
     first = len(done) + 1
@@ -1133,7 +1135,8 @@ def build_parser() -> argparse.ArgumentParser:
     sb.add_argument("--run-dir", type=Path, required=True)
     sb.add_argument("--rounds", type=int, help="rounds to add (default: the prepared count)")
     sb.add_argument("--partition", help="default: the prepared partition")
-    sb.add_argument("--setup-minutes", type=int, default=5)
+    sb.add_argument("--setup-minutes", type=int,
+                    help="setup allowance in the job's --time (default: the prepared one, 5)")
     sb.add_argument("--after", help="job id the first round waits for (afterany)")
     sb.add_argument("--begin", help="earliest start of the first round (sbatch --begin)")
 
