@@ -236,9 +236,14 @@ if [ "$MODE" = headless ]; then
         # until the round's deadline. The wait counts against the round's wall clock, except
         # that up to USAGE_LIMIT_EXTENSION_SECONDS of it (over the round) moves the deadline
         # out by the same amount; the lead then gets a `budget: time` steering note for the
-        # longer budget (LEAD_BUDGET_MINUTES plus the extension so far).
+        # longer budget (LEAD_BUDGET_MINUTES plus the extension over all rounds so far: the
+        # earlier rounds' total comes from round.json, as the host's budget counted it), and
+        # ./time_left reads this round's extension from USAGE_LIMIT_EXTENSION_FILE.
         deadline=$(( $(date +%s) + AGENT_SECONDS ))
         extension_cap=${USAGE_LIMIT_EXTENSION_SECONDS:-0}
+        extension_file=${USAGE_LIMIT_EXTENSION_FILE:-/tmp/megabench-usage-limit-extension.json}
+        extended_before=$(jq -r '.usage_limit_extension_before_s // 0' "$CONTROL/round.json" 2>/dev/null)
+        [[ "$extended_before" =~ ^[0-9]+$ ]] || extended_before=0
         extended=0
         last=/tmp/claude-last.jsonl
         quick=0
@@ -288,6 +293,8 @@ if [ "$MODE" = headless ]; then
             [ "$extend" -lt 0 ] && extend=0
             deadline=$(( deadline + extend ))
             extended=$(( extended + extend ))
+            jq -cn --argjson r "$ROUND" --argjson x "$extended" '{round: $r, extended_s: $x}' \
+                > "$extension_file" 2>/dev/null || true
             if [ "$wake" -ge $(( deadline - 300 )) ]; then
                 jq -cn --arg t "$(date -Is)" --argjson w "$wake" --argjson e "$extend" \
                     --argjson x "$extended" \
@@ -303,8 +310,9 @@ if [ "$MODE" = headless ]; then
             resume_args
             first="/goal $goal"
             second="The session stopped on the account's usage limit, which has now reset. Check the state of the optimization (vibesys-cli, git) and continue toward the goal; relaunch any workers that were stopped."
-            if [ "$extended" -gt 0 ] && [ -n "${LEAD_BUDGET_MINUTES:-}" ]; then
-                second="$second Operator steering note: budget: time $(( LEAD_BUDGET_MINUTES + (extended + 59) / 60 ))m. The harness has extended the run by $(( (extended + 59) / 60 )) min in all to make up for usage-limit waits, so measure this budget from the run's original start time, as before."
+            all_extended=$(( extended_before + extended ))
+            if [ "$all_extended" -gt 0 ] && [ -n "${LEAD_BUDGET_MINUTES:-}" ]; then
+                second="$second Operator steering note: budget: time $(( LEAD_BUDGET_MINUTES + (all_extended + 59) / 60 ))m. The harness has extended the run by $(( (all_extended + 59) / 60 )) min in all to make up for usage-limit waits, so measure this budget from the run's original start time, as before."
             fi
         done
     fi

@@ -293,12 +293,21 @@ VIBESYS_GOAL = ("the /vibesys:optimize run on task {case} has given its final re
 
 # ./time_left in the workspace: the agent budget left over all rounds (time between rounds,
 # while the next job waits for GPUs, does not count). RUN/control/round.json is written by
-# the host at the start of each round.
+# the host at the start of each round. RUN/control is read-only in the container, so
+# container_entry.sh writes the time this round's deadline has moved out for usage-limit
+# waits to USAGE_LIMIT_EXTENSION_FILE (container-local /tmp, fresh each round); it counts
+# only when it names this round.
+USAGE_LIMIT_EXTENSION_FILE = "/tmp/megabench-usage-limit-extension.json"
 TIME_LEFT = """#!/bin/sh
-exec python3 - "{control}/round.json" <<'PY'
+exec python3 - "{control}/round.json" "${{USAGE_LIMIT_EXTENSION_FILE:-{extension}}}" <<'PY'
 import json, sys, time
 r = json.load(open(sys.argv[1]))
-spent = time.time() - r["start"]
+try:
+    e = json.load(open(sys.argv[2]))
+    extended = max(0, int(e["extended_s"])) if e.get("round") == r["round"] else 0
+except (OSError, ValueError, TypeError, KeyError, AttributeError):
+    extended = 0
+spent = time.time() - r["start"] - extended
 slot = max(0, r["slot_seconds"] - spent) / 60
 total = max(0, r["budget_seconds"] - r["used_seconds_before"] - spent) / 60
 print(f"{{int(total)}} minutes left of the {{r['budget_seconds'] // 60}}-minute agent budget")
@@ -756,7 +765,7 @@ def customize_workspace(workspace: Path, control: Path, overlays: list[Path], sn
     for overlay in overlays:
         shutil.copytree(overlay, workspace, dirs_exist_ok=True, symlinks=True)
     tool = workspace / "time_left"
-    tool.write_text(TIME_LEFT.format(control=control))
+    tool.write_text(TIME_LEFT.format(control=control, extension=USAGE_LIMIT_EXTENSION_FILE))
     tool.chmod(0o755)
     if snapshots:
         check = workspace / "check_candidate"
@@ -946,8 +955,6 @@ def round_summary(run: Path, number: int) -> dict:
         if event.get("type") == "harness_usage_limit_wait":
             out["usage_limit_waits"] += 1
             out["usage_limit_wait_s"] += int(event.get("waited_s") or 0)
-            out["usage_limit_extension_s"] = max(out["usage_limit_extension_s"],
-                                                 int(event.get("extended_total_s") or 0))
         if event.get("type") == "tool_use":
             out["tool_calls"] += 1
             if index < len(times):
@@ -956,6 +963,9 @@ def round_summary(run: Path, number: int) -> dict:
             cost = (event.get("part") or {}).get("cost")
             if isinstance(cost, (int, float)):
                 out["cost_usd"] = (out["cost_usd"] or 0) + cost
+    # The same accounting as the round budget: entry.sh's own lines, capped at the setting.
+    from . import container_harvest as harvest
+    out["usage_limit_extension_s"] = harvest.usage_limit_extension(run, number)
     grades = sorted((run / "results").glob(f"round-{number}-*.jsonl"))
     record = None
     for line in grades[-1].read_text().splitlines() if grades else []:

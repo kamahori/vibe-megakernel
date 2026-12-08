@@ -174,21 +174,37 @@ def review(directory: Path) -> list[str]:
     return problems
 
 
+# The keys of a harness_usage_limit_wait line as container_entry.sh writes it (jq -c).
+USAGE_LIMIT_WAIT_KEYS = {"type", "time", "wake", "waited_s", "extended_by_s", "extended_total_s"}
+
+
 def usage_limit_extension(run: Path, number: int) -> int:
-    """Seconds round NUMBER's deadline moved out for usage-limit waits (container_entry.sh)."""
-    total = 0
+    """Seconds round NUMBER's deadline moved out for usage-limit waits (container_entry.sh).
+
+    Only lines in entry.sh's own format count, and the total is capped at the run's
+    USAGE_LIMIT_EXTENSION_SECONDS, so nothing else printed to the log can buy budget.
+    """
     log = run / "logs" / f"agent-round-{number}.out"
-    if log.exists():
-        for line in log.read_text(errors="replace").splitlines():
-            if '"harness_usage_limit_wait"' not in line:
-                continue
-            try:
-                event = json.loads(line)
-            except ValueError:
-                continue
-            if event.get("type") == "harness_usage_limit_wait":
-                total = max(total, int(event.get("extended_total_s") or 0))
-    return total
+    if not (log.exists() and (run / "run.env").exists()):
+        return 0
+    cap = int(_env(run).get("USAGE_LIMIT_EXTENSION_SECONDS") or 0)
+    if cap <= 0:
+        return 0
+    total = 0
+    for line in log.read_text(errors="replace").splitlines():
+        if not line.startswith('{"type":"harness_usage_limit_wait",'):
+            continue
+        try:
+            event = json.loads(line)
+        except ValueError:
+            continue
+        if not (isinstance(event, dict) and event.get("type") == "harness_usage_limit_wait"
+                and USAGE_LIMIT_WAIT_KEYS <= event.keys() <= USAGE_LIMIT_WAIT_KEYS | {"gave_up"}):
+            continue
+        value = event["extended_total_s"]
+        if isinstance(value, int) and not isinstance(value, bool) and value > 0:
+            total = max(total, value)
+    return min(total, cap)
 
 
 def budget(run: Path, number: int) -> int:
@@ -196,16 +212,21 @@ def budget(run: Path, number: int) -> int:
     total = int(env["BUDGET_SECONDS"])
     slot = int(env["AGENT_SECONDS"])
     # Time that moved a round's deadline out for a usage-limit wait was not agent time.
-    used = 0
+    used = extended = 0
     for path in (run / "state").glob("round-*.elapsed"):
         done = int(path.name.split("-")[1].split(".")[0])
-        used += max(0, int(path.read_text().split()[0]) - usage_limit_extension(run, done))
+        extension = usage_limit_extension(run, done)
+        extended += extension
+        used += max(0, int(path.read_text().split()[0]) - extension)
     left = max(0, total - used)
     seconds = min(slot, left)
     now = int(time.time())
     (run / "control/round.json").write_text(json.dumps({
         "round": number, "start": now, "slot_seconds": seconds, "budget_seconds": total,
-        "used_seconds_before": used, "last_slot": left <= slot}) + "\n")
+        "used_seconds_before": used, "last_slot": left <= slot,
+        # Earlier rounds' usage-limit extensions: entry.sh adds this round's to it for the
+        # lead's `budget: time` steering note.
+        "usage_limit_extension_before_s": extended}) + "\n")
     return seconds if seconds >= 120 else 0
 
 
