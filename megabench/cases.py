@@ -386,6 +386,22 @@ CASES: tuple[Case, ...] = (
            "expert_parallel", "p3", ready=True, gpus=8, ep=8, atol=0.003, rtol=0.003,
            note="FP8 x MXFP4 routed-expert layer over EP8 all-to-all; verified bitwise against the serial run on eight B200 GPUs.")
       for tokens in (512, 4096)),
+    # The same layer on one GPU without communication. The 48 experts have the
+    # weights and shapes of one EP8 rank's local experts (expert e has the EP8 cases'
+    # weights for expert e). The load is statistically equivalent, not identical: T
+    # tokens get a fresh top-6-of-48 routing, so the GPU always gets exactly 6T rows
+    # (T/8 per expert on average), while EP8 rank 0 gets a variable number from the
+    # top-6-of-384 routing of all 8T tokens (27,439 vs 24,576 rows at T=4096, seed 104729).
+    # Route, linear1, SwiGLU, FP8 requantization, linear2 and combine.
+    *(Case(f"megamoe-layer-deepseek-v4-pro-1gpu-e48-t{tokens}", "megamoe_layer",
+           "deepseek-ai/DeepSeek-V4-Pro", "moe_layer",
+           {"tokens": tokens, "experts": 48, "topk": 6, "hidden": 7168,
+            "intermediate": 3072, "act_block": 32, "swiglu_limit": 10},
+           "routed_moe", "p3", ready=True, atol=0.003, rtol=0.003,
+           note="Single-GPU FP8 x MXFP4 routed-expert layer: one EP8 rank's local experts with "
+                "statistically equivalent load (exactly 6T routed rows), without dispatch/combine "
+                "communication.")
+      for tokens in (512, 4096)),
     # One DSpark iteration: verify the committed token plus 5 proposals (6 rows)
     # against 2,048 cached tokens, accept the greedy prefix, draft 5 more.
     Case("dsv41-flash-dspark-step-k5-ctx2k", "dsv41_dspark_step",

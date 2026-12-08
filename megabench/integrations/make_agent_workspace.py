@@ -778,7 +778,14 @@ def make_workspace(case_id: str, output: Path, *, agent: str = "vibesys",
         "return to their source rank (the reference uses all-to-all). Complete all "
         "communication inside run. The budget includes NCCL kernels and is one GPU launch per rank. "
         "Use an allocation with all required GPUs visible. Nsight capture of spawned "
-        "ranks requires `--target-processes all`.\n\n" if case.family == "megamoe_layer" else
+        "ranks requires `--target-processes all`.\n\n" if case.family == "megamoe_layer" and case.gpus > 1 else
+        f"This single-GPU case has no communication: all {case.params['experts']} experts are "
+        "local, with the weights and shapes of one EP8 rank's local experts, and the "
+        f"{case.params['tokens']} tokens are routed top-{case.params['topk']} among them, a load "
+        "statistically equivalent to (not identical to) what one EP8 rank receives. Routed "
+        "(token, slot) rows are grouped by expert on this GPU and combined back to their tokens "
+        "here.\n\n"
+        if case.family == "megamoe_layer" else
         f"The evaluator starts {case.gpus} rank processes with TP={case.tp}, the upstream "
         "DeepSeek-V4.1 runtime layout. `build(case)` receives `case['execution']`: rank, world_size, "
         "tp_rank, ep_rank, device, backend, and live tp_group/ep_group handles. Attention and indexer "
