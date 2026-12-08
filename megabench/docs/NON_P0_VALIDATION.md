@@ -7,7 +7,7 @@ tensor layouts are recorded in [`model_specs.json`](../tasks/model_specs.json).
 The current scoring gate is `Case.ready` in [`cases.py`](../cases.py).
 Full Kimi-K3 decode is deferred at the user's request; it remains visible and
 disabled. Two single-layer Kimi-K3 EP8 cases are enabled instead, as are the
-two MegaMoE EP8 layer cases.
+two MegaMoE EP8 layer cases and their two single-GPU counterparts.
 
 | Case | Implementation and timed boundary | Validation and current gate |
 | --- | --- | --- |
@@ -26,6 +26,7 @@ two MegaMoE EP8 layer cases.
 | π0.5 action chunk | Untimed SigLIP/PaliGemma prefix fixture; ten timed Euler steps of the 18-layer action expert with adaRMS time conditioning | Pinned LeRobot `PI05Pytorch` matches end to end on CPU (relative L2 0.0013 at reduced geometry); full B200 candidate harness passes; enabled |
 | Waypoint-1.5-1B latent frame | Four denoise passes and the σ=0 cache-commit pass over 512 tokens, local and dilated global rolling KV, controller fusion layers | Clean-room reference; pinned upstream `model.py`/`modular_blocks.py` match in FP32 (relative K/V write error 2.5e-7) and BF16 on CPU; full B200 candidate harness passes; enabled |
 | MegaMoE DeepSeek-V4-Pro EP8 (512, 4,096 tokens per rank) | Routed experts only: FP8 dispatch, FP8×MXFP4 gate/up, clamped SwiGLU, weighted per-32 FP8 requantization, down projection, combine | Pinned DeepGEMM quantizers and Transformers `DeepseekV4Experts` agree with the unquantized path to 7e-5; CPU and full eight-B200 EP8 outputs equal the serial run bit for bit for both seeds and both sizes; candidate harness passes; enabled |
+| MegaMoE DeepSeek-V4-Pro single GPU (48 experts, 512 and 4,096 tokens) | Same routed-expert math as EP8 without dispatch/combine communication; weights and shapes of one EP8 rank's local experts, statistically equivalent load (fresh top-6-of-48 routing, exactly 6T rows) | Runs the EP8 cases' serial reference path with no process group; CPU harness passes; one-B200 harness with the reference submission passes correctness; enabled |
 
 The full EAGLE iteration consumes target features entering layers 2, 16 and
 29, matching the pinned EAGLE implementation. The corrected taps agree with
@@ -371,6 +372,16 @@ seeds. The slowest rank's eager CUDA-event median was 67.8 ms (t512) and
 75.2 ms (t4096), with 3,293–3,307 kernels per rank, so the
 reference is `non_megakernel`, as expected. Each verify step took about a
 minute and each harness run about 45 s; the job took 3 min 35 s.
+
+### MegaMoE single-GPU layers
+
+The single-GPU cases use the serial reference path that the EP8 validation
+above checked against the EP run. On one B200 the harness ran the reference submission
+on both cases. Correctness passed in 3 of 3 trials for each, with 1.32%
+relative error against the oracle (as on EP8). The CUDA-event median was
+62.5 ms (t512) and 68.9 ms (t4096), with 3,281 and 3,287 kernels, so the
+reference is `non_megakernel`, as expected. The CUDA Graph baseline is
+unavailable because the reference synchronizes with the host.
 
 ### DeepSeek-V4.1-Flash DSpark iteration
 

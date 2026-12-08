@@ -101,7 +101,7 @@ class SolTests(unittest.TestCase):
         p = megamoe.params
         self.assertEqual(row["tensor_flops"],
                          2 * p["tokens"] * p["topk"] * 3 * p["intermediate"] * p["hidden"])
-        # The single-GPU case is one EP8 rank's work without the link term.
+        # The single-GPU case has one EP8 rank's average work without the link term.
         for tokens in (512, 4096):
             wide, single = (estimate_case(Case(**(select_cases("all", [i])[0].to_dict() | {"ready": True})))
                             for i in (f"megamoe-layer-deepseek-v4-pro-ep8-t{tokens}",

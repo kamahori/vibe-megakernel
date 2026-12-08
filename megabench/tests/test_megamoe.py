@@ -190,7 +190,7 @@ class MegaMoETests(unittest.TestCase):
                     self.assertEqual(len(report['trials']), 2)
                     self.assertTrue(all(trial['serial_comparison']['y']['bitwise_equal'] for trial in report['trials']))
 
-    def test_single_gpu_catalog_is_one_ep8_ranks_work(self):
+    def test_single_gpu_catalog_matches_ep8_rank_shapes_and_average_load(self):
         cases = single_gpu_cases()
         self.assertEqual([case.params['tokens'] for case in cases], [512, 4096])
         ep8 = {case.params['tokens']: case for case in megamoe_cases()}

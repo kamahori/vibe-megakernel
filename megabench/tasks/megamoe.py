@@ -22,7 +22,13 @@ the serial and EP layouts, so per-expert GEMMs see identical operands and
 row counts, and the EP result equals the serial result bit for bit.
 
 Single-GPU cases (``gpus == ep == 1``) are that serial problem: one process,
-all ``experts`` local, no communication.
+all ``experts`` local, no communication. With 48 experts they have the weights
+and shapes of one EP8 rank's local experts (expert e is EP8 expert e) and a
+statistically equivalent load, not the same rows: ``tokens`` tokens get a fresh
+top-k routing among the 48 experts, so the GPU always gets exactly
+``tokens*topk`` rows, while EP8 rank 0 receives a variable number from the
+routing of all ``8*tokens`` tokens over 384 experts (for example 27,439 rather
+than 24,576 rows at 4,096 tokens).
 """
 
 from __future__ import annotations
