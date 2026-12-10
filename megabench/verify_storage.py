@@ -41,7 +41,8 @@ def mxfp4_matrix(seed, name, rows, cols, device, *, row_range=None, col_range=No
             torch.empty((r1-r0, (c1-c0)//32), device='meta', dtype=torch.uint8))
 
 
-def audit(case):
+def meta_inputs(case, rank=0):
+    """One rank's native inputs as meta tensors (shapes and dtypes only)."""
     # Checkpoint cases have the synthetic shapes; only their norm gammas and
     # router bias are FP32 instead of BF16 (about 2 MB more per rank).
     case = replace(case, checkpoint='', gate='band')
@@ -51,7 +52,12 @@ def audit(case):
          patch.object(glm53, 'fp8_matrix', fp8_matrix), \
          patch.object(kimi, 'mxfp4_matrix', mxfp4_matrix), \
          patch.object(kimi_layer, 'mxfp4_matrix', mxfp4_matrix):
-        values = module.make_inputs(case, 104729, 'meta', rank=0)
+        return module.make_inputs(case, 104729, 'meta', rank=rank)
+
+
+def audit(case):
+    values = meta_inputs(case)
+    case = replace(case, checkpoint='', gate='band')
     by_dtype = Counter()
     for value in values.values():
         by_dtype[str(value.dtype)] += value.numel()*value.element_size()

@@ -128,6 +128,30 @@ class SolTests(unittest.TestCase):
         self.assertEqual(parts("vla-action-step-pi05-b1")["expert_weights"],
                          pi05["denoise_steps"] * one["expert_weights"])
 
+    def test_frontier_tp_decode_floor_counts_selected_experts_from_real_shapes(self) -> None:
+        # Issue #23's hand estimates: GLM-5.3-Flash TP4 reads about 6.05 GB per rank,
+        # and GLM-5.2 TP8 has a 0.863 ms HBM floor at 8 TB/s per GPU.
+        glm53, glm52 = select_cases("all", ["glm53-flash-step", "glm52-step"])
+        row = estimate_case(glm53, 5.3, measured_ms=12.755)
+        self.assertEqual(row["bound"], "hbm")
+        self.assertAlmostEqual(row["minimum_gb"], 6.055, places=3)
+        self.assertAlmostEqual(row["percent_of_sol"], 9.0, places=1)
+        self.assertAlmostEqual(estimate_case(glm52)["hbm_floor_ms"], 0.863, places=3)
+
+        def part(case: Case, name: str, **params) -> int:
+            case = Case(**(case.to_dict() | {"params": case.params | params}))
+            return {x["name"]: x["bytes"] for x in estimate_case(case)["components"]}[name]
+
+        # Each rank reads its TP slice of the top-k routed experts only.
+        experts = part(glm52, "routed_expert_weights")
+        self.assertEqual(part(glm52, "routed_expert_weights", topk=4) * 2, experts)
+        # Sparse attention reads at most index_topk old latent rows (the indexer's
+        # own cache is still read in full), so a dense read of every row costs more.
+        for case in select_cases("all", ["deepseek-v32-step-ctx4k", "deepseek-v32-step-ctx32k"]):
+            with self.subTest(case=case.id):
+                self.assertLess(part(case, "old_cache_and_state"),
+                                part(case, "old_cache_and_state", index_topk=case.params["context"]))
+
     def test_bandwidth_scales_floor_and_rejects_invalid_values(self) -> None:
         case = select_cases("p0")[0]
         base = estimate_case(case)

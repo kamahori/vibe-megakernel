@@ -169,7 +169,13 @@ compute time, and synchronization, so it is a lower bound rather than an
 achievable latency target. The TTS, VLA, world-model and MegaMoE cases have
 compute-heavy steps, so their floor is the largest of that HBM bound, dense
 tensor-core time (B200 BF16 2.25 PFLOP/s, FP8 4.5 PFLOP/s) and NVLink time
-(900 GB/s per GPU); `bound` names the binding resource. Families without a traffic model return `unavailable`. `--suite all` marks planned cases unavailable until
+(900 GB/s per GPU); `bound` names the binding resource. The tensor-parallel
+frontier decode cases (DeepSeek-V3.2, GLM-5.2, GLM-5.3-Flash) are counted per
+rank from the workload's own input shapes and dtypes, built on the meta device:
+the rank's slice of the selected routed experts, one embedding row, everything
+else it holds read once, and for DSA at most `index_topk` old latent rows. Their
+link term is two hidden-row all-reduces per layer; all-reduce latency, which
+usually dominates at batch one, is not modeled. Families without a traffic model return `unavailable`. `--suite all` marks planned cases unavailable until
 their oracle and tensor geometry are defined.
 
 Repeat in four other fresh agent sessions, each with its own `--case`,

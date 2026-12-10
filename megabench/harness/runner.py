@@ -677,8 +677,11 @@ def main(argv: list[str] | None = None) -> int:
                 "MoE counts only selected experts; speculative verification reuses weights across positions.",
                 "Peak bandwidth, perfect reuse, and no scratch, synchronization, or compute costs are assumed.",
                 "This is an HBM lower bound, not a prediction of achievable runtime.",
-                "TTS, VLA, world-model and MegaMoE rows also report dense B200 tensor-core and NVLink "
-                "bounds; their floor_ms is the largest of the three.",
+                "TTS, VLA, world-model, MegaMoE and TP frontier-decode rows also report dense B200 "
+                "tensor-core and NVLink bounds; their floor_ms is the largest of the three.",
+                "TP frontier-decode rows (DeepSeek-V3.2, GLM-5.2, GLM-5.3-Flash) count one rank's real "
+                "input shapes, its slice of the selected routed experts, and at most index_topk old "
+                "latent rows; all-reduce latency is not modeled.",
             ],
             "cases": estimates,
         }
