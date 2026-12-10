@@ -1,4 +1,5 @@
-"""Query measured B200 primitive costs.
+"""Query measured GPU primitive costs: B200 rows in CUDA workspaces, AMD rows
+(MI300X, MI210) in rocm workspaces.
 
   primdb list [family]                       families, primitives, parameter ranges, metrics
   primdb q WHAT [k=v ...] [--near k=v ...]   rows of a family or primitive (prefix ending in '.')
