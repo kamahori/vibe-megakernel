@@ -12,6 +12,7 @@ step. It omits scratch traffic, synchronization, and instruction cost.
 from __future__ import annotations
 
 import math
+import re
 
 from .cases import Case
 
@@ -360,8 +361,83 @@ def _quant_prefill_work(case: Case) -> tuple[list[dict], list[dict], int]:
     return bytes_, flops, 0
 
 
+_ROUTED_EXPERT = re.compile(r"l\d+_(gate|up|down)(_scale)?")
+
+
+def _frontier_work(case: Case) -> tuple[list[dict], list[dict], int]:
+    """One tensor-parallel rank of a native frontier decode step, from its real input shapes.
+
+    The rank's inputs are built on the meta device, so byte counts follow the
+    workload's own sharding and dtypes (FP8 weights and their scales, BF16
+    projections, FP32 recurrent state). Routed experts are counted for the
+    selected experts only; every rank holds a TP slice of each expert, so
+    each rank reads its slice of the top-k experts per MoE layer. Sparse (DSA)
+    attention reads at most index_topk old latent rows. One embedding row is
+    read. Everything else (attention, dense and shared FFN,
+    routers, LM-head shard, old caches and recurrent state) is read once.
+    Two TP all-reduces of one hidden row per layer cross the links.
+    """
+    from .verify_storage import meta_inputs
+
+    p = case.params
+    experts, topk, batch = p["experts"], p["topk"], p["batch"]
+    selected = min(experts, topk * batch)
+    groups = {name: 0 for name in ("routed_expert_weights", "embedding_rows", "lm_head_shard",
+                                   "attention_ffn_and_router_weights", "old_cache_and_state")}
+    weight_elements = cache_writes = state_writes = logits_rows = 0
+    for name, tensor in meta_inputs(case).items():
+        size = tensor.numel() * tensor.element_size()
+        if _ROUTED_EXPERT.fullmatch(name) and tensor.dim() == 3 and tensor.shape[0] == experts:
+            groups["routed_expert_weights"] += size * selected // experts
+            weight_elements += tensor.numel() * selected // experts if not name.endswith("_scale") else 0
+        elif name == "embed":
+            groups["embedding_rows"] += batch * size // tensor.shape[0]
+        elif name == "lm_head":
+            groups["lm_head_shard"] += size
+            logits_rows = tensor.shape[0]
+            weight_elements += tensor.numel()
+        elif "cache" in name or name.endswith("_state"):
+            # DSA attends to at most index_topk old positions; the indexer's own cache is read in full.
+            sparse = "index" not in name and "index_topk" in p and tensor.shape[0] == p["context"]
+            groups["old_cache_and_state"] += (size * min(p["context"], p["index_topk"]) // p["context"]
+                                              if sparse else size)
+            if name.endswith("_state"):
+                state_writes += size
+            elif tensor.dim() >= 1 and tensor.shape[0] == p["context"]:
+                cache_writes += batch * size // p["context"]
+        elif tensor.dim() >= 2:
+            groups["attention_ffn_and_router_weights"] += size
+            weight_elements += tensor.numel()
+        else:
+            groups["attention_ffn_and_router_weights"] += size
+    details = {
+        "routed_expert_weights": f"the {selected} selected of {experts} routed experts per MoE layer, "
+                                 "this rank's TP slice, with block scales",
+        "embedding_rows": f"{batch} embedding row(s) of this rank's vocabulary shard",
+        "lm_head_shard": "this rank's vocabulary rows of the LM head",
+        "attention_ffn_and_router_weights": "attention/indexer projections, dense and shared FFN, "
+                                            "routers, norms and scales on this rank",
+        "old_cache_and_state": "old indexer caches, the index_topk selected latent rows, "
+                               "and recurrent/conv state, read once",
+    }
+    bytes_ = [{"name": name, "bytes": value, "detail": details[name]} for name, value in groups.items()]
+    bytes_ += [
+        {"name": "cache_and_state_writes", "bytes": cache_writes + state_writes,
+         "detail": "one new row per cache and the updated recurrent/conv state"},
+        {"name": "logits_writes", "bytes": batch * logits_rows * FP32_BYTES,
+         "detail": "this rank's FP32 logits shard"},
+    ]
+    flops = [{"name": "weight_gemvs", "dtype": "bf16", "flops": 2 * batch * weight_elements,
+              "detail": "two FLOPs per weight read, at the BF16 rate"}]
+    tp = case.tp
+    allreduces = 2 * p["layers"]
+    link = round(allreduces * 2 * (tp - 1) / tp * batch * p["hidden"] * BF16_BYTES)
+    return bytes_, flops, link
+
+
 WORK_MODELS = {"megamoe_layer": _megamoe_work, "vla_action_step": _pi05_work, "tts_frame_step": _csm_work,
-               "world_frame_step": _waypoint_work}
+               "world_frame_step": _waypoint_work, "glm52_step": _frontier_work,
+               "glm53_flash_step": _frontier_work, "deepseek_v32_step": _frontier_work}
 
 
 def work_model(case: Case):
