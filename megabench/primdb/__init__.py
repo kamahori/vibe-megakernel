@@ -1,6 +1,7 @@
-"""Measured B200 primitive costs, for sizing kernel work to hardware shapes.
+"""Measured GPU primitive costs, for sizing kernel work to hardware shapes.
 
-Rows live in JSONL files: the trusted seed next to this module, an optional
+Rows live in JSONL files: the trusted seed next to this module (seed.jsonl,
+B200; rocm workspaces pass seed_amd.jsonl, MI300X and MI210), an optional
 cache of rows that earlier runs of the case measured ($PRIMDB_CACHE, see
 cache.py), and an optional local file (primdb_local.jsonl or $PRIMDB_LOCAL)
 that workspace benchmarks append to. See schema.md.
