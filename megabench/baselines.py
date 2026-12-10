@@ -93,12 +93,88 @@ def _dense(case: Case, device) -> Step:
     return step
 
 
+def _aiter_available(device) -> bool:
+    """ROCm with AITER installed: the MoE step's experts run as AITER's fused MoE."""
+    if torch.version.hip is None or torch.device(device).type != "cuda":
+        return False
+    try:
+        import aiter.fused_moe  # noqa: F401
+    except ImportError:
+        return False
+    return True
+
+
+# AITER's fused MoE reads each layer's gate and up projections as one
+# [experts, 2 * intermediate, hidden] matrix, both matrices pre-shuffled into
+# its tile layout. A serving engine packs them once when it loads the
+# checkpoint; the baseline packs them on the first call for a given weight
+# tensor (an untimed warmup call) and reuses the packed copy afterwards.
+_AITER_PACKED: dict[tuple[int, int], tuple[torch.Tensor, torch.Tensor]] = {}
+
+
+def _aiter_pack(wg: torch.Tensor, wu: torch.Tensor, wd: torch.Tensor,
+                layer: int) -> tuple[torch.Tensor, torch.Tensor]:
+    key = (wg.data_ptr(), layer)
+    if key not in _AITER_PACKED:
+        from aiter.ops.shuffle import shuffle_weight
+
+        w13 = torch.cat((wg[layer], wu[layer]), dim=1)
+        _AITER_PACKED[key] = (shuffle_weight(w13, (16, 16)),
+                              shuffle_weight(wd[layer].contiguous(), (16, 16)))
+    return _AITER_PACKED[key]
+
+
+@torch.library.custom_op("megabench::aiter_moe", mutates_args=())
+def _aiter_moe(x: torch.Tensor, router: torch.Tensor, wg: torch.Tensor, wu: torch.Tensor,
+               wd: torch.Tensor, layer: int, topk: int) -> torch.Tensor:
+    """One layer's routed experts as AITER runs them in vLLM and SGLang:
+    ``topk_softmax`` picks the experts and their renormalized weights from the
+    FP32 router logits (softmax over the top-k logits, as the reference), then
+    ``fused_moe`` sorts the tokens and runs the two CK GEMM stages."""
+    from aiter import topk_softmax
+    from aiter.fused_moe import fused_moe
+
+    w13, w2 = _aiter_pack(wg, wu, wd, layer)
+    weights = torch.empty((1, topk), dtype=torch.float32, device=x.device)
+    experts = torch.empty((1, topk), dtype=torch.int32, device=x.device)
+    order = torch.empty((1, topk), dtype=torch.int32, device=x.device)
+    topk_softmax(weights, experts, order, router[None], True)
+    return fused_moe(x[None], w13, w2, weights, experts)[0]
+
+
+@_aiter_moe.register_fake
+def _(x: torch.Tensor, router: torch.Tensor, wg: torch.Tensor, wu: torch.Tensor,
+      wd: torch.Tensor, layer: int, topk: int) -> torch.Tensor:
+    return torch.empty_like(x)
+
+
 def _moe(case: Case, device) -> Step:
+    """Qwen3 MoE decode. On ROCm with AITER installed, each layer's routing and
+    experts run as AITER's ``topk_softmax`` and fused MoE, the kernels vLLM and
+    SGLang use on AMD GPUs; elsewhere ``torch.topk`` picks the experts and
+    ``index_select`` gathers their weights."""
     from .tasks.moe import config
 
     cfg = config(case)
     qh, kvh, d = cfg.q_heads, cfg.kv_heads, cfg.head_dim
     cos, sin = _rope_row(cfg, case.params["context"], device)
+    use_aiter = _aiter_available(device)
+
+    def experts(t: Inputs, layer: int, xn: torch.Tensor, router: torch.Tensor) -> torch.Tensor:
+        if use_aiter:
+            return _aiter_moe(xn, router, t["wg"], t["wu"], t["wd"], layer, cfg.topk)
+        top_v, top_i = torch.topk(router, cfg.topk)
+        probs = torch.softmax(top_v, dim=-1)
+        # Gather the selected experts by device index instead of reading
+        # each expert id on the host.
+        gate = t["wg"][layer].index_select(0, top_i) @ xn
+        up = t["wu"][layer].index_select(0, top_i) @ xn
+        hidden = F.silu(gate) * up
+        down = (t["wd"][layer].index_select(0, top_i) @ hidden.unsqueeze(-1)).squeeze(-1)
+        acc = torch.zeros_like(xn, dtype=torch.float32)
+        for slot in range(cfg.topk):
+            acc = acc + down[slot].float() * probs[slot]
+        return acc.to(xn.dtype)
 
     def step(t: Inputs) -> dict[str, torch.Tensor]:
         x = _row(t["embed"], t["token"])
@@ -109,18 +185,7 @@ def _moe(case: Case, device) -> Step:
             v_writes.append(v)
             xn = _rms(x, t["ln2"][layer], cfg.eps)
             router = t["wrt"][layer].float() @ xn.float()
-            top_v, top_i = torch.topk(router, cfg.topk)
-            probs = torch.softmax(top_v, dim=-1)
-            # Gather the selected experts by device index instead of reading
-            # each expert id on the host.
-            gate = t["wg"][layer].index_select(0, top_i) @ xn
-            up = t["wu"][layer].index_select(0, top_i) @ xn
-            hidden = F.silu(gate) * up
-            down = (t["wd"][layer].index_select(0, top_i) @ hidden.unsqueeze(-1)).squeeze(-1)
-            acc = torch.zeros_like(x, dtype=torch.float32)
-            for slot in range(cfg.topk):
-                acc = acc + down[slot].float() * probs[slot]
-            x = x + acc.to(x.dtype)
+            x = x + experts(t, layer, xn, router)
         logits = (t["lm_head"] @ _rms(x, t["fnorm"], cfg.eps)).float()
         return {"logits": logits, "next_token": logits.argmax().to(torch.int64),
                 "k_write": torch.stack(k_writes), "v_write": torch.stack(v_writes)}
@@ -561,6 +626,7 @@ def timing_baselines(case: Case, inputs: Inputs, device: str, warmup: int,
         result["variants"][name] = entry
     if best_name is not None:
         result["best"] = {"variant": best_name, "cuda_event_p50_ms": best_ms}
+    _AITER_PACKED.clear()
     return result
 
 
@@ -585,9 +651,9 @@ def cached_timing_baselines(case: Case, inputs: Inputs, device: str, warmup: int
     from .tasks.workloads import _module
 
     versions = {"torch": torch.__version__}
-    for name in ("triton", "flashinfer"):
+    for name in ("triton", "flashinfer", "aiter"):
         try:
-            versions[name] = importlib.import_module(name).__version__
+            versions[name] = getattr(importlib.import_module(name), "__version__", "unknown")
         except ImportError:
             versions[name] = None
     sources = [Path(__file__), Path(_module(case).__file__)]

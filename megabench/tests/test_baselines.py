@@ -35,6 +35,11 @@ class CaptureSafeBaselineTests(unittest.TestCase):
                 with self.subTest(case=case.id, seed=seed), torch.inference_mode():
                     _assert_matches(self, case, make_inputs(case, seed))
 
+    def test_the_moe_baseline_uses_aiter_only_on_rocm_gpus(self) -> None:
+        from ..baselines import _aiter_available
+
+        self.assertFalse(_aiter_available("cpu"))
+
     def test_speculative_baseline_follows_every_acceptance_length(self) -> None:
         for accepted in range(TINY_SPEC.params["draft_depth"] + 1):
             with self.subTest(accepted=accepted), torch.inference_mode():
