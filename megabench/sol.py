@@ -31,6 +31,9 @@ REFERENCE_GPU = "NVIDIA B200"
 HBM_PEAK_TB_S: tuple[tuple[str, str, float], ...] = (
     (r"\bg?b300\b", "NVIDIA B300", 8.0),
     (r"\bg?b200\b", "NVIDIA B200", 8.0),
+    # GH200 (Grace Hopper): 96 GB HBM3 at 4.0 TB/s, 144 GB HBM3e at 4.9 TB/s.
+    (r"\bgh200\b.*\b144\s*g", "NVIDIA GH200 144GB HBM3e", 4.9),
+    (r"\bgh200\b", "NVIDIA GH200 96GB HBM3", 4.0),
     (r"\bh200\b", "NVIDIA H200", 4.8),
     (r"\bh100\b.*\bnvl\b", "NVIDIA H100 NVL", 3.9),
     (r"\bh100\b.*\bpcie\b", "NVIDIA H100 PCIe", 2.0),
@@ -54,13 +57,14 @@ HBM_PEAK_TB_S: tuple[tuple[str, str, float], ...] = (
     (r"\bmi35[05]x\b", "AMD Instinct MI350X/MI355X", 8.0),
     (r"\bmi325x\b", "AMD Instinct MI325X", 6.0),
     (r"\bmi300[xa]?\b", "AMD Instinct MI300X/MI300A", 5.3),
-    (r"\bmi250x?\b", "AMD Instinct MI250/MI250X", 3.2),
+    # torch exposes each MI250(X) GCD as its own device: 1.6 TB/s of the package's 3.2.
+    (r"\bmi250x?\b", "AMD Instinct MI250/MI250X (one GCD)", 1.6),
     (r"\bmi210\b", "AMD Instinct MI210", 1.6),
 )
 # ROCm fallback when the marketing name is missing: the gfx arch (gcnArchName).
 ROCM_ARCH_TB_S = {"gfx950": ("AMD Instinct MI350 series (gfx950)", 8.0),
                   "gfx942": ("AMD Instinct MI300 series (gfx942)", 5.3),
-                  "gfx90a": ("AMD Instinct MI210 (gfx90a)", 1.6)}
+                  "gfx90a": ("AMD Instinct MI210 / MI250 GCD (gfx90a)", 1.6)}
 
 
 def lookup_hbm_tb_s(name: str | None, arch: str | None = None) -> tuple[str, float] | None:
@@ -77,8 +81,9 @@ def lookup_hbm_tb_s(name: str | None, arch: str | None = None) -> tuple[str, flo
 def detect_gpu() -> tuple[str | None, str | None]:
     """(device name, ROCm gfx arch or None) of the current torch device; (None, None) without one.
 
-    Queries device properties only (no tensor, no CUDA context), and every MegaBench child
-    process is a fresh subprocess, so this is safe in a parent process."""
+    Queries device properties only and allocates no tensor, but ``current_device`` does
+    initialize CUDA in this process (``torch.cuda._lazy_init``). Every MegaBench child
+    process is a fresh subprocess, not a fork, so that is safe in a parent process."""
     try:
         import torch
 
@@ -106,7 +111,8 @@ def resolve_hbm_bandwidth(explicit: float | dict | None = None, *, gpu_name: str
     if explicit is not None:
         if not math.isfinite(explicit) or explicit <= 0:
             raise ValueError("bandwidth_tb_s must be finite and positive")
-        return {"tb_s": float(explicit), "gpu": gpu_name or "unspecified GPU",
+        return {"tb_s": float(explicit),
+                "gpu": gpu_name or detect_gpu()[0] or "unspecified GPU",
                 "source": "--bandwidth-tb-s"}
     if gpu_name is None:
         gpu_name, arch = detect_gpu()

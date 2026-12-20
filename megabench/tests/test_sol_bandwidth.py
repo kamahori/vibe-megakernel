@@ -53,7 +53,8 @@ class BandwidthTableTests(unittest.TestCase):
             "NVIDIA GeForce RTX 4090": 1.008, "NVIDIA GeForce RTX 5090": 1.792,
             "NVIDIA RTX PRO 6000 Blackwell Server Edition": 1.792,
             "AMD Instinct MI300X": 5.3, "AMD Instinct MI325X": 6.0, "AMD Instinct MI355X": 8.0,
-            "AMD Instinct MI250X/MI250": 3.2, "AMD Instinct MI210": 1.6,
+            "AMD Instinct MI250X/MI250": 1.6, "AMD Instinct MI250X": 1.6, "AMD Instinct MI210": 1.6,
+            "NVIDIA GH200 480GB": 4.0, "NVIDIA GH200 144G HBM3e": 4.9,
         }
         for name, tb_s in expected.items():
             with self.subTest(name=name):
@@ -84,6 +85,10 @@ class ResolveTests(unittest.TestCase):
         with device("NVIDIA H200"):
             explicit = sol.resolve_hbm_bandwidth(1.0)
         self.assertEqual((explicit["tb_s"], explicit["source"]), (1.0, "--bandwidth-tb-s"))
+        # The visible device is still named next to an explicit bandwidth.
+        self.assertEqual(explicit["gpu"], "NVIDIA H200")
+        with device(None):
+            self.assertEqual(sol.resolve_hbm_bandwidth(1.0)["gpu"], "unspecified GPU")
         for bad in (0.0, -1.0, float("nan")):
             with device(None), self.assertRaises(ValueError):
                 sol.resolve_hbm_bandwidth(bad)

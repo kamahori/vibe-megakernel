@@ -12,6 +12,16 @@ from pathlib import Path
 from ..cases import Case, select_cases
 from ..harness.runner import main
 from ..sol import estimate_case
+from ._reference_gpu import B200_REFERENCE
+
+
+# The expected floors below are at the B200 reference bandwidth on any host.
+def setUpModule() -> None:
+    B200_REFERENCE.start()
+
+
+def tearDownModule() -> None:
+    B200_REFERENCE.stop()
 
 
 class SolTests(unittest.TestCase):
