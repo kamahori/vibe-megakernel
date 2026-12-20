@@ -68,6 +68,11 @@ def _rope_row(cfg, context: int, device) -> tuple[torch.Tensor, torch.Tensor]:
 
 
 def _dense(case: Case, device, pdl: bool = False) -> Step:
+    """Qwen3 dense decode: ``_dense_batched`` for a batched case, else one token.
+
+    ``pdl`` applies to the FlashInfer kernels of the batched path only; the single-token
+    path has none, so the Dense case's ``pdl`` option does not change its b1-s128 baseline.
+    """
     from .tasks.dense import _batched, _qwen3_config
 
     if _batched(case):
@@ -100,7 +105,8 @@ def _dense_batched(case: Case, device, pdl: bool = False) -> Step:
     (planned once from the case's KV lengths, one page per sequence) with the new
     token's own key merged by LSE, and cuBLAS GEMMs for the projections and MLP
     (torch.compile fuses the norms, RoPE and residuals around them). Same math
-    order as ``references.qwen3.batched_step``."""
+    order as ``references.qwen3.batched_step``. Off CUDA, the reference's masked
+    attention replaces FlashInfer (a CPU check of the rest of the step)."""
     from .tasks.dense import _qwen3_config
     from .tasks.references.qwen3 import rope_tables
 
@@ -115,39 +121,12 @@ def _dense_batched(case: Case, device, pdl: bool = False) -> Step:
     cos = cos_table[lens][:, None].to(torch.bfloat16)
     sin = sin_table[lens][:, None].to(torch.bfloat16)
     scale = d ** -0.5
-    import flashinfer
-
-    shape = (rows, context, kvh, d)
-    wrapper = flashinfer.BatchDecodeWithPagedKVCacheWrapper(
-        torch.empty(128 << 20, dtype=torch.uint8, device=device), "NHD",
-        use_cuda_graph=True, use_tensor_cores=True,
-        paged_kv_indptr_buffer=torch.arange(rows + 1, dtype=torch.int32, device=device),
-        paged_kv_indices_buffer=torch.arange(rows, dtype=torch.int32, device=device),
-        paged_kv_last_page_len_buffer=torch.tensor(lengths, dtype=torch.int32, device=device))
-    wrapper.plan(torch.arange(rows + 1, dtype=torch.int32, device=device),
-                 torch.arange(rows, dtype=torch.int32, device=device),
-                 torch.tensor(lengths, dtype=torch.int32, device=device),
-                 qh, kvh, d, context, q_data_type=torch.bfloat16,
-                 kv_data_type=torch.bfloat16, sm_scale=scale)
-
-    def run(q, k, v, kcache, vcache):
-        return wrapper.run(q, (kcache.view(shape), vcache.view(shape)), return_lse=True,
-                           enable_pdl=pdl)
-
-    key = len(_ATTENTION)
-    _ATTENTION[key] = run
+    cuda = torch.device(device).type == "cuda"
+    key = _paged_decode_attention(lengths, context, qh, kvh, d, scale, device, pdl) \
+        if cuda else None
 
     def rotate(x: torch.Tensor) -> torch.Tensor:
         return x * cos + _rot_half(x) * sin
-
-    def merge_own_key(out, lse, q, k, v):
-        own = (q.float().view(rows, kvh, qh // kvh, d) * k.float()[:, :, None]).sum(-1)
-        own = own.view(rows, qh) * (scale * math.log2(math.e))
-        top = torch.maximum(lse, own)
-        old, new = torch.exp2(lse - top), torch.exp2(own - top)
-        value = v.float().repeat_interleave(qh // kvh, dim=1)
-        merged = (out.float() * old[..., None] + value * new[..., None]) / (old + new)[..., None]
-        return merged.to(q.dtype)
 
     def step(t: Inputs) -> dict[str, torch.Tensor]:
         x = t["embed"].index_select(0, t["token"].reshape(-1))
@@ -160,8 +139,12 @@ def _dense_batched(case: Case, device, pdl: bool = False) -> Step:
             q, k = rotate(q), rotate(k)
             k_writes.append(k)
             v_writes.append(v)
-            o, lse = _gemma_attention(key, q, k, v, t["kcache"][layer], t["vcache"][layer])
-            o = merge_own_key(o, lse, q, k, v)
+            if cuda:
+                o, lse = _gemma_attention(key, q, k, v, t["kcache"][layer], t["vcache"][layer])
+                o = _merge_own_key(o, lse, q, k, v, scale)
+            else:
+                o = _masked_decode_attention(t["kcache"][layer], t["vcache"][layer], q, k, v,
+                                             lengths)
             x = x + o.reshape(rows, qh * d) @ t["wo"][layer].T
             xn = _rms(x, t["ln2"][layer], cfg.eps)
             gate = xn @ t["wg"][layer].T
@@ -331,6 +314,24 @@ def _merge_own_key(out: torch.Tensor, lse: torch.Tensor, q: torch.Tensor, k: tor
     return merged.to(q.dtype)
 
 
+def _masked_decode_attention(kcache: torch.Tensor, vcache: torch.Tensor, q: torch.Tensor,
+                             k: torch.Tensor, v: torch.Tensor,
+                             lengths: tuple[int, ...]) -> torch.Tensor:
+    """Off CUDA: the plain masked decode attention of the grading reference.
+
+    ``kcache``/``vcache`` hold one layer's padded cache rows, viewable as
+    [rows, context, kvh, d]; sequence b sees positions below ``lengths[b]`` and its new key.
+    """
+    rows, kvh, d = k.shape
+    kcache, vcache = kcache.view(rows, -1, kvh, d), vcache.view(rows, -1, kvh, d)
+    outs = []
+    for b, n in enumerate(lengths):
+        keys = torch.cat((kcache[b, :n], k[b:b + 1]), 0)
+        values = torch.cat((vcache[b, :n], v[b:b + 1]), 0)
+        outs.append(attention(q[b], keys, values))
+    return torch.stack(outs)
+
+
 # Expert weights repacked for FlashInfer's CUTLASS MoE ([up; gate] per expert), made once
 # per weight tensor as a serving engine stores them, and reused by later calls. A serving
 # engine holds only the packed copy; here the inputs keep the unpacked weights too, so the
@@ -440,17 +441,6 @@ def _moe(case: Case, device, experts: str | None = None, pdl: bool = False) -> S
     def rotate(x: torch.Tensor) -> torch.Tensor:
         return x * cos + _rot_half(x) * sin
 
-    def masked_attention(t, layer, q, k, v):
-        # Off CUDA: the plain masked attention of the grading reference.
-        caches = t["kcache"][layer].view(rows, context, kvh, d), \
-            t["vcache"][layer].view(rows, context, kvh, d)
-        outs = []
-        for b, n in enumerate(lengths):
-            keys = torch.cat((caches[0][b, :n], k[b:b + 1]), 0)
-            values = torch.cat((caches[1][b, :n], v[b:b + 1]), 0)
-            outs.append(attention(q[b], keys, values))
-        return torch.stack(outs)
-
     def step(t: Inputs) -> dict[str, torch.Tensor]:
         x = t["embed"].index_select(0, t["token"].reshape(-1))
         k_writes, v_writes = [], []
@@ -466,7 +456,8 @@ def _moe(case: Case, device, experts: str | None = None, pdl: bool = False) -> S
                 o, lse = _gemma_attention(key, q, k, v, t["kcache"][layer], t["vcache"][layer])
                 o = _merge_own_key(o, lse, q, k, v, scale)
             else:
-                o = masked_attention(t, layer, q, k, v)
+                o = _masked_decode_attention(t["kcache"][layer], t["vcache"][layer], q, k, v,
+                                             lengths)
             x = x + o.reshape(rows, qh * d) @ t["wo"][layer].T
             xn = _rms(x, t["ln2"][layer], cfg.eps)
             router = xn.float() @ t["wrt"][layer].float().T
