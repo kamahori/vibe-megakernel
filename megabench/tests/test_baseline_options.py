@@ -68,6 +68,24 @@ class BaselineOptionsTests(unittest.TestCase):
         self.assertNotIn("best", result)
         self.assertIn("TypeError", result["unavailable"])
 
+    def test_pdl_option_turns_on_inductor_pdl_while_timing(self) -> None:
+        import torch._inductor.config as inductor_config
+
+        seen = []
+
+        def record(*args, **kwargs):
+            seen.append(inductor_config.triton.enable_pdl)
+            raise ImportError("stop after build")
+
+        before = inductor_config.triton.enable_pdl
+        for pdl in (True, False):
+            with mock.patch.object(baselines, "build", side_effect=record):
+                baselines.timing_baselines(DENSE, {}, "cpu", 1, 1, expected={}, exact={},
+                                           variants=("torch_compile_graph",),
+                                           options={"pdl": pdl})
+        self.assertEqual(seen, [True, False])
+        self.assertEqual(inductor_config.triton.enable_pdl, before)
+
 
 class DenseBatchedBaselineTests(unittest.TestCase):
     def test_batched_case_dispatches_and_matches_the_reference_on_cpu(self) -> None:

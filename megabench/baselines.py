@@ -414,7 +414,8 @@ def _moe(case: Case, device, experts: str | None = None, pdl: bool = False) -> S
     grouped GEMM) or as FlashInfer's fused CUTLASS MoE (``"cutlass"``). Both are opaque
     to torch.compile, which fuses the norms, RoPE, routing and residuals around them.
     ``pdl`` turns on programmatic dependent launch in the FlashInfer kernels; the
-    Inductor kernels follow ``torch._inductor.config.triton.enable_pdl``.
+    Inductor kernels follow ``torch._inductor.config.triton.enable_pdl``, which
+    ``timing_baselines`` sets from the same option.
     """
     from .tasks.moe import _batched, config
     from .tasks.references.qwen3 import rope_tables
@@ -808,19 +809,24 @@ def timing_baselines(case: Case, inputs: Inputs, device: str, warmup: int,
         plans = {name: plans[name] for name in variants}
 
     best_name, best_ms = None, math.inf
-    for name, setup in plans.items():
-        entry: dict = {}
-        try:
-            fn, setup_ms = setup()
-            entry["setup_ms"] = setup_ms
-            entry["correctness"] = _compare(expected, fn(inputs), case, device, exact)
-            entry["timing"] = _measure(fn, inputs, device, warmup, reps)
-            p50 = entry["timing"]["cuda_event_p50_ms"]
-            if p50 < best_ms:
-                best_name, best_ms = name, p50
-        except Exception as exc:  # report and continue with other variants
-            entry["unavailable"] = f"{type(exc).__name__}: {str(exc)[:2000]}"
-        result["variants"][name] = entry
+    # The ``pdl`` option also turns on programmatic dependent launch in the Inductor
+    # kernels, as compare_baselines does; torch.compile generates them on the first call.
+    import torch._inductor.config as inductor_config
+
+    with inductor_config.patch({"triton.enable_pdl": bool((options or {}).get("pdl", False))}):
+        for name, setup in plans.items():
+            entry: dict = {}
+            try:
+                fn, setup_ms = setup()
+                entry["setup_ms"] = setup_ms
+                entry["correctness"] = _compare(expected, fn(inputs), case, device, exact)
+                entry["timing"] = _measure(fn, inputs, device, warmup, reps)
+                p50 = entry["timing"]["cuda_event_p50_ms"]
+                if p50 < best_ms:
+                    best_name, best_ms = name, p50
+            except Exception as exc:  # report and continue with other variants
+                entry["unavailable"] = f"{type(exc).__name__}: {str(exc)[:2000]}"
+            result["variants"][name] = entry
     _PACKED.clear()
     if best_name is not None:
         result["best"] = {"variant": best_name, "cuda_event_p50_ms": best_ms}
