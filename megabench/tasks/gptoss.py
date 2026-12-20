@@ -13,7 +13,8 @@ import math
 import torch
 
 from ..cases import Case
-from .common import fill_layer_weights, random_norm, random_weight, rms
+from .common import (fill_layer_weights, random_embedding, random_norm, random_weight,
+                     residual_fan_in, rms)
 from .quantization import pack_mxfp4, unpack_mxfp4
 
 
@@ -45,7 +46,9 @@ def make_inputs(case: Case, seed: int, device: str) -> dict[str, torch.Tensor]:
     g = torch.Generator(device=device).manual_seed(seed)
     values = {
         "token": torch.randint(p["vocab"], (), generator=g, device=device),
-        "embed": random_weight(g, device, (p["vocab"], h), h),
+        # Embedding and residual-branch outputs (wo, expert down) are
+        # conditioned (common.py); the down weights before MXFP4 packing.
+        "embed": random_embedding(g, device, (p["vocab"], h)),
         "lm_head": random_weight(g, device, (p["vocab"], h), h),
         "ln1": random_norm(g, device, (layers, h)),
         "ln2": random_norm(g, device, (layers, h)),
@@ -54,7 +57,8 @@ def make_inputs(case: Case, seed: int, device: str) -> dict[str, torch.Tensor]:
     for name, rows, cols in (("wq", qdim, h), ("wk", kdim, h),
                              ("wv", kdim, h), ("wo", h, qdim),
                              ("router", experts, h)):
-        values[name] = fill_layer_weights(g, device, (layers, rows, cols), cols)
+        fan_in = residual_fan_in(cols, layers) if name == "wo" else cols
+        values[name] = fill_layer_weights(g, device, (layers, rows, cols), fan_in)
         bias_name = "router_bias" if name == "router" else "b" + name[1:]
         values[bias_name] = (0.02 * torch.randn(
             (layers, rows), generator=g, device=device)).to(torch.bfloat16)
@@ -66,7 +70,8 @@ def make_inputs(case: Case, seed: int, device: str) -> dict[str, torch.Tensor]:
         scales = torch.empty(blocks.shape[:-1], dtype=torch.uint8, device=device)
         for layer in range(layers):
             for expert in range(experts):
-                base = random_weight(g, device, (inputs, outputs), inputs)
+                fan_in = residual_fan_in(inputs, layers) if name == "down" else inputs
+                base = random_weight(g, device, (inputs, outputs), fan_in)
                 blocks[layer, expert], scales[layer, expert] = pack_mxfp4(base)
         values[name + "_blocks"], values[name + "_scales"] = blocks, scales
         values[name + "_bias"] = (0.02 * torch.randn(

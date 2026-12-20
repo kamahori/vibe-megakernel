@@ -20,7 +20,7 @@ import torch.distributed as dist
 import torch.nn.functional as F
 
 from ..cases import Case
-from .common import rms
+from .common import EMBED_FAN_IN, residual_fan_in, rms
 from .distributed import matrix, seed_for, reduce_sum, greedy_token
 from .frontier import fp8_matrix, linear, route
 from .parallel import initialize
@@ -46,9 +46,14 @@ def make_inputs(case: Case, seed: int, device: str, *, rank: int | None = None) 
         if dimension % tp:
             raise ValueError('heads, FFN intermediates and vocabulary must divide TP')
     split = lambda n: (rank*(n//tp), (rank+1)*(n//tp))
+    # Synthetic weights are conditioned (common.py): a unit-RMS embedding, and
+    # every projection into the residual streams (attention o, dense and
+    # expert down, shared-expert down) sampled with common.residual_gain.
+    residual = lambda cols: residual_fan_in(cols, p['layers'])
     values = {'token': torch.tensor(seed_for(seed, 'token') % p['vocab'], device=device)}
     for name in ('embed', 'lm_head'):
-        values[name] = matrix(seed, name, p['vocab'], h, h, device, row_range=split(p['vocab']))
+        values[name] = matrix(seed, name, p['vocab'], h, EMBED_FAN_IN if name == 'embed' else h, device,
+                              row_range=split(p['vocab']))
     values['fnorm'] = (matrix(seed, 'fnorm', 1, h, 100, device)[0].float()+1).to(torch.bfloat16)
     for name in ('ln1', 'ln2'):
         values[name] = (matrix(seed, name, p['layers'], h, 100, device).float()+1).to(torch.bfloat16)
@@ -62,9 +67,9 @@ def make_inputs(case: Case, seed: int, device: str, *, rank: int | None = None) 
         prefix = f'l{layer}_'
         def bf16(name, rows, cols, rr=None, cr=None, fan_in=None):
             values[prefix+name] = matrix(seed, prefix+name, rows, cols, fan_in or cols, device, row_range=rr, col_range=cr)
-        def fp8(name, rows, cols, rr=None, cr=None):
+        def fp8(name, rows, cols, rr=None, cr=None, fan_in=None):
             values[prefix+name], values[prefix+name+'_scale'] = fp8_matrix(
-                seed, prefix+name, rows, cols, device, False, row_range=rr, col_range=cr)
+                seed, prefix+name, rows, cols, device, False, row_range=rr, col_range=cr, fan_in=fan_in)
         def norm(name, width):
             values[prefix+name] = (matrix(seed, prefix+name, 1, width, 100, device)[0].float()+1).to(torch.bfloat16)
         if mla_layer(layer):
@@ -74,7 +79,7 @@ def make_inputs(case: Case, seed: int, device: str, *, rank: int | None = None) 
             fp8('qb', heads*nope, qrank, rr=split(heads*nope))
             fp8('ka', krank, h)
             bf16('kb', heads*(nope+vd), krank, rr=split(heads*(nope+vd)))
-            fp8('o', h, heads*vd, cr=split(heads*vd))
+            fp8('o', h, heads*vd, cr=split(heads*vd), fan_in=residual(heads*vd))
             norm('qn', qrank)
             norm('kn', krank)
             # Cached rows are RMS-normalized latents and LayerNorm keys: unit scale.
@@ -92,7 +97,7 @@ def make_inputs(case: Case, seed: int, device: str, *, rank: int | None = None) 
         else:
             for name in ('q', 'k', 'v'):
                 bf16(name, qdim, h, rr=split(qdim))
-            bf16('o', h, qdim, cr=split(qdim))
+            bf16('o', h, qdim, cr=split(qdim), fan_in=residual(qdim))
             bf16('fa', d, h)
             bf16('fb', qdim, d, rr=split(qdim))
             bf16('beta', p['linear_heads'], h, rr=split(p['linear_heads']))
@@ -114,7 +119,7 @@ def make_inputs(case: Case, seed: int, device: str, *, rank: int | None = None) 
             inter = p['dense_intermediate']
             fp8('gate', inter, h, rr=split(inter))
             fp8('up', inter, h, rr=split(inter))
-            fp8('down', h, inter, cr=split(inter))
+            fp8('down', h, inter, cr=split(inter), fan_in=residual(inter))
         else:
             inter, experts = p['intermediate'], p['experts']
             values[prefix+'router'] = matrix(seed, prefix+'router', experts, h, h, device)
@@ -126,14 +131,15 @@ def make_inputs(case: Case, seed: int, device: str, *, rank: int | None = None) 
                 weights = torch.empty((experts, r, c), device=device, dtype=torch.float8_e4m3fn)
                 scales = torch.empty((experts, -(-r//128), -(-c//128)), device=device)
                 for expert in range(experts):
-                    quant, scale = fp8_matrix(seed, prefix+name+f':{expert}', rows, cols, device, False, row_range=rr, col_range=cr)
+                    quant, scale = fp8_matrix(seed, prefix+name+f':{expert}', rows, cols, device, False, row_range=rr, col_range=cr,
+                                              fan_in=residual(cols) if name == 'down' else None)
                     weights[expert].copy_(quant)
                     scales[expert].copy_(scale)
                 values[prefix+name], values[prefix+name+'_scale'] = weights, scales
             shared = inter*p['shared_experts']
             fp8('shared_gate', shared, h, rr=split(shared))
             fp8('shared_up', shared, h, rr=split(shared))
-            fp8('shared_down', h, shared, cr=split(shared))
+            fp8('shared_down', h, shared, cr=split(shared), fan_in=residual(shared))
     return values
 
 

@@ -15,7 +15,7 @@ import torch.distributed as dist
 import torch.nn.functional as F
 
 from ..cases import Case
-from .common import attention, rms, rope
+from .common import EMBED_FAN_IN, attention, residual_fan_in, rms, rope
 from .parallel import initialize
 
 
@@ -62,7 +62,10 @@ def make_inputs(case: Case, seed: int, device: str, *, rank: int | None = None) 
         raise ValueError("invalid rank or TP/EP topology")
     split = lambda n: (tensor_rank * (n // tp), (tensor_rank + 1) * (n // tp))
     values = {"token": torch.tensor(seed_for(seed, "token") % vocab, device=device)}
-    values["embed"] = matrix(seed, "embed", vocab, h, h, device, row_range=split(vocab))
+    # The Qwen3 MoE embedding and residual-branch outputs (wo, expert wd) are
+    # conditioned (common.py); Gemma's tied embedding and dense FFN are not.
+    values["embed"] = matrix(seed, "embed", vocab, h, h if gemma else EMBED_FAN_IN, device,
+                             row_range=split(vocab))
     if not gemma:
         values["lm_head"] = matrix(seed, "lm_head", vocab, h, h, device, row_range=split(vocab))
     for name in (("ln1", "ln2", "ln3", "ln4") if gemma else ("ln1", "ln2")):
@@ -84,9 +87,10 @@ def make_inputs(case: Case, seed: int, device: str, *, rank: int | None = None) 
                    "wd": (h, inter, None, split(inter))}
     for name, (rows, cols, rr, cr) in shapes.items():
         local_rows, local_cols = (rr[1] - rr[0] if rr else rows), (cr[1] - cr[0] if cr else cols)
+        fan_in = residual_fan_in(cols, layers) if name == "wo" and not gemma else cols
         weights = torch.empty((layers, local_rows, local_cols), dtype=torch.bfloat16, device=device)
         for layer in range(layers):
-            weights[layer].copy_(matrix(seed, f"{name}:{layer}", rows, cols, cols, device,
+            weights[layer].copy_(matrix(seed, f"{name}:{layer}", rows, cols, fan_in, device,
                                        row_range=rr, col_range=cr))
         values[name] = weights
     if not gemma:
@@ -100,13 +104,14 @@ def make_inputs(case: Case, seed: int, device: str, *, rank: int | None = None) 
         for name in ("wg", "wu", "wd"):
             rows, cols = (h, inter) if name == "wd" else (inter, h)
             rr, cr = (None, split(inter)) if name == "wd" else (split(inter), None)
+            fan_in = residual_fan_in(cols, layers) if name == "wd" else cols
             local_rows, local_cols = (rows if rr is None else inter // tp), (cols if cr is None else inter // tp)
             weights = torch.empty((layers, local_experts, local_rows, local_cols), dtype=torch.bfloat16, device=device)
             for layer in range(layers):
                 for expert in range(local_experts):
                     global_expert = expert_rank * local_experts + expert
                     weights[layer, expert].copy_(matrix(seed, f"{name}:{layer}:{global_expert}",
-                                                       rows, cols, cols, device, row_range=rr, col_range=cr))
+                                                       rows, cols, fan_in, device, row_range=rr, col_range=cr))
             values[name] = weights
     for name in ("kcache", "vcache"):
         weights = torch.empty((layers, p["context"], p["kv_heads"] // tp, d), dtype=torch.bfloat16, device=device)

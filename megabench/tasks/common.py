@@ -99,3 +99,47 @@ def fill_layer_weights(generator: torch.Generator, device: str,
     for layer in range(shape[0]):
         out[layer].copy_(random_weight(generator, device, shape[1:], fan_in))
     return out
+
+
+# Conditioning of synthetic full-model weights.
+#
+# A deep random network with fan-in-scaled weights is chaotic: every residual
+# branch adds an update as large as the stream, so BF16 rounding differences,
+# amplified by MoE route flips, grow layer by layer until the BF16 reference is
+# uncorrelated with its FP32 oracle (logits 70-140% relative L2 apart) and no
+# implementation can be graded. Trained checkpoints are not chaotic: their
+# per-layer updates are small relative to the stream. Synthetic full-model
+# MoE steps therefore sample
+#
+# * the token embedding with unit element RMS (``random_embedding``). With a
+#   fan-in-scaled embedding the first branch output is about sqrt(hidden)
+#   times larger than the embedding, and the pre-norm stack normalizes any
+#   branch gain away; and
+# * every projection that writes back into the residual stream (attention
+#   output, dense and expert down, shared-expert down, latent up) with gain
+#   ``residual_gain(layers)`` = 1/(4 * sqrt(2 * layers)) beyond fan-in, so
+#   the 2 * layers branch updates together stay below the embedding's scale.
+#
+# Quantized weights take the gain in the BF16 sample, before the format's own
+# packer runs (``residual_fan_in``): FP8 and MXFP4 payloads and scales stay
+# valid, and any gain is possible, where scaling E8M0 scales could only apply
+# powers of two. Separate LM heads keep fan-in scaling; they read the
+# RMS-normalized final stream, so the logits' scale does not change.
+EMBED_FAN_IN = 1
+RESIDUAL_GAIN_DIVISOR = 4
+
+
+def residual_gain(layers: int) -> float:
+    """Gain beyond fan-in of a residual-branch output projection."""
+    return 1.0 / (RESIDUAL_GAIN_DIVISOR * (2 * layers) ** 0.5)
+
+
+def residual_fan_in(fan_in: int, layers: int) -> int:
+    """Sampling fan-in whose scale ``fan_in ** -0.5`` includes ``residual_gain(layers)``."""
+    return fan_in * 2 * layers * RESIDUAL_GAIN_DIVISOR ** 2
+
+
+def random_embedding(generator: torch.Generator, device: str,
+                     shape: tuple[int, ...]) -> torch.Tensor:
+    """Unit-RMS embedding rows; draws from ``generator`` exactly as random_weight."""
+    return random_weight(generator, device, shape, EMBED_FAN_IN)
