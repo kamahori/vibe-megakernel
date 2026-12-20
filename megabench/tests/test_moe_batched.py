@@ -2,11 +2,15 @@
 
 from __future__ import annotations
 
+import importlib.util
+import math
 import unittest
 from dataclasses import replace
+from unittest import mock
 
 import torch
 
+from .. import baselines
 from ..baselines import build
 from ..cases import select_cases
 from ..harness.correctness import _compare
@@ -78,6 +82,81 @@ class BatchedMoeTests(unittest.TestCase):
         self.assertAlmostEqual(parts["active_expert_weights"] / per_expert, expected, places=2)
         self.assertEqual(parts["old_kv_cache_reads"], 2 * 48 * 1600 * 4 * 128 * 2)
         self.assertGreater(four["hbm_floor_ms"], one["hbm_floor_ms"])
+
+
+class MergeOwnKeyTests(unittest.TestCase):
+    def test_merge_matches_attention_over_cache_and_new_key(self) -> None:
+        torch.manual_seed(0)
+        rows, qh, kvh, d, width = 3, 8, 2, 16, 7
+        scale = d ** -0.5
+        q = torch.randn(rows, qh, d)
+        kc, vc = torch.randn(rows, width, kvh, d), torch.randn(rows, width, kvh, d)
+        k, v = torch.randn(rows, kvh, d), torch.randn(rows, kvh, d)
+        group = qh // kvh
+
+        def attend(keys, values):  # [rows, T, kvh, d] -> output, base-2 LSE
+            keys = keys.repeat_interleave(group, dim=2)
+            values = values.repeat_interleave(group, dim=2)
+            scores = torch.einsum("rhd,rthd->rht", q, keys) * scale
+            out = torch.einsum("rht,rthd->rhd", scores.softmax(-1), values)
+            return out, torch.logsumexp(scores, -1) / math.log(2)
+
+        cached, lse = attend(kc, vc)
+        full, _ = attend(torch.cat((kc, k[:, None]), 1), torch.cat((vc, v[:, None]), 1))
+        merged = baselines._merge_own_key(cached, lse, q, k, v, scale)
+        torch.testing.assert_close(merged, full, atol=1e-5, rtol=1e-5)
+
+
+class TimingBaselineErrorTests(unittest.TestCase):
+    def test_builder_error_marks_variants_unavailable(self) -> None:
+        # A missing FlashInfer must not turn a candidate's evaluation into an error.
+        with mock.patch.object(baselines, "build", side_effect=ImportError("no flashinfer")):
+            result = baselines.timing_baselines(BASE, {}, "cpu", 1, 1, expected={}, exact={},
+                                                variants=("torch_compile_graph",))
+        self.assertNotIn("best", result)
+        self.assertIn("ImportError", result["variants"]["torch_compile_graph"]["unavailable"])
+        self.assertIn("no flashinfer", result["unavailable"])
+
+
+# FlashInfer decode needs a supported head size; the fused CUTLASS MoE needs 128-wide tiles.
+GPU_TINY = TINY | {"hidden": 256, "q_heads": 4, "kv_heads": 2, "head_dim": 128,
+                   "experts": 8, "topk": 2, "intermediate": 256, "context": 64}
+
+
+@unittest.skipUnless(torch.cuda.is_available() and importlib.util.find_spec("flashinfer"),
+                     "needs a CUDA GPU and FlashInfer")
+class GpuBaselineTests(unittest.TestCase):
+    """The CUDA paths that are timed: FlashInfer decode plus the own-key merge, and the
+    grouped and fused CUTLASS experts, each against the ragged reference."""
+
+    def check(self, experts: str) -> None:
+        case = replace(BASE, params=BASE.params | GPU_TINY | {"batch": 3},
+                       contexts=(64, 17, 40), atol=0.03, rtol=0.03, bf16_rtol=0.03)
+        for seed in (1, 2):
+            with self.subTest(experts=experts, seed=seed), torch.inference_mode():
+                values = moe.make_inputs(case, seed=seed, device="cuda")
+                expected = moe.reference(case, values)
+                _compare(expected, build(case, "cuda", experts=experts)(values), case, "cuda",
+                         expected)
+        baselines._PACKED.clear()
+
+    def test_grouped_experts(self) -> None:
+        if torch.cuda.get_device_capability() < (9, 0):
+            self.skipTest("torch._grouped_mm needs SM90 or newer")
+        self.check("grouped")
+
+    def test_cutlass_experts(self) -> None:
+        self.check("cutlass")
+
+    def test_batch_one(self) -> None:
+        case = replace(BASE, params=BASE.params | GPU_TINY, atol=0.03, rtol=0.03,
+                       bf16_rtol=0.03)
+        with torch.inference_mode():
+            values = moe.make_inputs(case, seed=4, device="cuda")
+            expected = moe.reference(case, values)
+            _compare(expected, build(case, "cuda", experts="cutlass")(values), case, "cuda",
+                     expected)
+        baselines._PACKED.clear()
 
 
 if __name__ == "__main__":
