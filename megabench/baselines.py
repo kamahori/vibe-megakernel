@@ -279,8 +279,64 @@ def _(key: int, q: torch.Tensor, k: torch.Tensor, v: torch.Tensor,
     return torch.empty_like(q), q.new_empty(q.shape[:2], dtype=torch.float32)
 
 
+def _paged_decode_attention(lengths: tuple[int, ...], context: int, qh: int, kvh: int, d: int,
+                            scale: float, device, pdl: bool = False) -> int:
+    """Register FlashInfer batch decode over each sequence's visible cache positions.
+
+    One page per sequence (its padded cache row of width ``context``), planned once from
+    the case's KV lengths as a serving engine plans a batch. The query sits after the
+    last cached position; ``_merge_own_key`` adds its own new key. Returns the key for
+    ``megabench::gemma_attention``, which yields the output and its base-2 LSE.
+    """
+    import flashinfer
+
+    rows = len(lengths)
+    shape = (rows, context, kvh, d)
+    wrapper = flashinfer.BatchDecodeWithPagedKVCacheWrapper(
+        torch.empty(128 << 20, dtype=torch.uint8, device=device), "NHD",
+        use_cuda_graph=True, use_tensor_cores=True,
+        paged_kv_indptr_buffer=torch.arange(rows + 1, dtype=torch.int32, device=device),
+        paged_kv_indices_buffer=torch.arange(rows, dtype=torch.int32, device=device),
+        paged_kv_last_page_len_buffer=torch.tensor(lengths, dtype=torch.int32, device=device))
+    wrapper.plan(torch.arange(rows + 1, dtype=torch.int32, device=device),
+                 torch.arange(rows, dtype=torch.int32, device=device),
+                 torch.tensor(lengths, dtype=torch.int32, device=device),
+                 qh, kvh, d, context, q_data_type=torch.bfloat16,
+                 kv_data_type=torch.bfloat16, sm_scale=scale)
+
+    def run(q, k, v, kcache, vcache):
+        return wrapper.run(q, (kcache.view(shape), vcache.view(shape)), return_lse=True,
+                           enable_pdl=pdl)
+
+    key = len(_ATTENTION)
+    _ATTENTION[key] = run
+    return key
+
+
+def _merge_own_key(out: torch.Tensor, lse: torch.Tensor, q: torch.Tensor, k: torch.Tensor,
+                   v: torch.Tensor, scale: float) -> torch.Tensor:
+    """Add the decode query's own new key to attention over the cache.
+
+    ``out`` [rows, qh, d] and its base-2 log-sum-exp ``lse`` [rows, qh] cover the cached
+    keys (FlashInfer's convention); ``k``/``v`` [rows, kvh, d] are the new key and value.
+    """
+    rows, qh, d = q.shape
+    kvh = k.shape[1]
+    own = (q.float().view(rows, kvh, qh // kvh, d) * k.float()[:, :, None]).sum(-1)
+    own = own.view(rows, qh) * (scale * math.log2(math.e))
+    top = torch.maximum(lse, own)
+    old, new = torch.exp2(lse - top), torch.exp2(own - top)
+    value = v.float().repeat_interleave(qh // kvh, dim=1)
+    merged = (out.float() * old[..., None] + value * new[..., None]) / (old + new)[..., None]
+    return merged.to(q.dtype)
+
+
 # Expert weights repacked for FlashInfer's CUTLASS MoE ([up; gate] per expert), made once
-# per weight tensor as a serving engine stores them, and reused by later calls.
+# per weight tensor as a serving engine stores them, and reused by later calls. A serving
+# engine holds only the packed copy; here the inputs keep the unpacked weights too, so the
+# packed copy costs about two-thirds of the expert weights again. The key is an address,
+# which a later tensor can reuse, so the cache lives only as long as one set of inputs:
+# ``timing_baselines`` (and ``compare_baselines``) clear it when they finish.
 _PACKED: dict[tuple, torch.Tensor] = {}
 
 
@@ -311,6 +367,9 @@ def _grouped_experts(xn: torch.Tensor, ids: torch.Tensor, scales: torch.Tensor,
 
     Group sizes stay on the device (``searchsorted`` of the sorted expert ids), so the
     step is capture-safe; experts no token picked are empty groups and read nothing.
+    Each token's expert outputs are added in FP32 in expert-id order (``index_add_``),
+    not in the reference's slot order (top-1 first); the difference is within tolerance.
+    The fused CUTLASS path (``_cutlass_moe``) adds them in the library's own order.
     """
     rows, k = ids.shape
     flat = ids.reshape(-1)
@@ -375,44 +434,11 @@ def _moe(case: Case, device, experts: str | None = None, pdl: bool = False) -> S
     cos = cos_table[lens][:, None].to(torch.bfloat16)  # [rows, 1, d]
     sin = sin_table[lens][:, None].to(torch.bfloat16)
     scale = d ** -0.5
-    key = None
-    if cuda:
-        import flashinfer
-
-        shape = (rows, context, kvh, d)  # one page per sequence: its padded cache row
-        wrapper = flashinfer.BatchDecodeWithPagedKVCacheWrapper(
-            torch.empty(128 << 20, dtype=torch.uint8, device=device), "NHD",
-            use_cuda_graph=True, use_tensor_cores=True,
-            paged_kv_indptr_buffer=torch.arange(rows + 1, dtype=torch.int32, device=device),
-            paged_kv_indices_buffer=torch.arange(rows, dtype=torch.int32, device=device),
-            paged_kv_last_page_len_buffer=torch.tensor(lengths, dtype=torch.int32,
-                                                       device=device))
-        # The query sits after the last cached position; its own key is merged below.
-        wrapper.plan(torch.arange(rows + 1, dtype=torch.int32, device=device),
-                     torch.arange(rows, dtype=torch.int32, device=device),
-                     torch.tensor(lengths, dtype=torch.int32, device=device),
-                     qh, kvh, d, context, q_data_type=torch.bfloat16,
-                     kv_data_type=torch.bfloat16, sm_scale=scale)
-
-        def run(q, k, v, kcache, vcache):
-            return wrapper.run(q, (kcache.view(shape), vcache.view(shape)), return_lse=True,
-                               enable_pdl=pdl)
-
-        key = len(_ATTENTION)
-        _ATTENTION[key] = run
+    key = _paged_decode_attention(lengths, context, qh, kvh, d, scale, device, pdl) \
+        if cuda else None
 
     def rotate(x: torch.Tensor) -> torch.Tensor:
         return x * cos + _rot_half(x) * sin
-
-    def merge_own_key(out, lse, q, k, v):
-        # FlashInfer's LSE is base 2.
-        own = (q.float().view(rows, kvh, qh // kvh, d) * k.float()[:, :, None]).sum(-1)
-        own = own.view(rows, qh) * (scale * math.log2(math.e))
-        top = torch.maximum(lse, own)
-        old, new = torch.exp2(lse - top), torch.exp2(own - top)
-        value = v.float().repeat_interleave(qh // kvh, dim=1)
-        merged = (out.float() * old[..., None] + value * new[..., None]) / (old + new)[..., None]
-        return merged.to(q.dtype)
 
     def masked_attention(t, layer, q, k, v):
         # Off CUDA: the plain masked attention of the grading reference.
@@ -438,7 +464,7 @@ def _moe(case: Case, device, experts: str | None = None, pdl: bool = False) -> S
             v_writes.append(v)
             if cuda:
                 o, lse = _gemma_attention(key, q, k, v, t["kcache"][layer], t["vcache"][layer])
-                o = merge_own_key(o, lse, q, k, v)
+                o = _merge_own_key(o, lse, q, k, v, scale)
             else:
                 o = masked_attention(t, layer, q, k, v)
             x = x + o.reshape(rows, qh * d) @ t["wo"][layer].T
@@ -747,13 +773,21 @@ def timing_baselines(case: Case, inputs: Inputs, device: str, warmup: int,
                     "variants": {}}
     if options:
         result["options"] = options
-    eager = build(case, device, **(options or {}))
+    built: list[Step] = []
     compiled_fn: list[Step] = []
+
+    def eager() -> Step:
+        # Built on first use inside each variant's try: a builder error (a missing
+        # FlashInfer, an unknown option) marks the variants unavailable instead of
+        # failing the evaluation of the candidate.
+        if not built:
+            built.append(build(case, device, **(options or {})))
+        return built[0]
 
     def compiled() -> Step:
         # One compile serves both the plain and the graph-replayed variant.
         if not compiled_fn:
-            compiled_fn.append(torch.compile(eager, mode=COMPILE_MODE,
+            compiled_fn.append(torch.compile(eager(), mode=COMPILE_MODE,
                                              fullgraph=True, dynamic=False))
         return compiled_fn[0]
 
@@ -775,8 +809,8 @@ def timing_baselines(case: Case, inputs: Inputs, device: str, warmup: int,
             return fn, (time.perf_counter() - start) * 1000
         return setup
 
-    plans["capture_safe_eager"] = plain(lambda: eager)
-    plans["capture_safe_graph"] = graphed(lambda: eager)
+    plans["capture_safe_eager"] = plain(eager)
+    plans["capture_safe_graph"] = graphed(eager)
     plans["torch_compile"] = plain(compiled)
     plans["torch_compile_graph"] = graphed(compiled)
     if variants is not None:
@@ -796,8 +830,14 @@ def timing_baselines(case: Case, inputs: Inputs, device: str, warmup: int,
         except Exception as exc:  # report and continue with other variants
             entry["unavailable"] = f"{type(exc).__name__}: {str(exc)[:2000]}"
         result["variants"][name] = entry
+    _PACKED.clear()
     if best_name is not None:
         result["best"] = {"variant": best_name, "cuda_event_p50_ms": best_ms}
+    else:
+        # No library time counts toward the score; say why next to the variants.
+        result["unavailable"] = next(
+            (entry["unavailable"] for entry in result["variants"].values()
+             if "unavailable" in entry), "no variant ran")
     return result
 
 
