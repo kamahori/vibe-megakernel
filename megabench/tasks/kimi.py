@@ -37,7 +37,7 @@ def full_layer(case: Case, layer: int) -> bool:
     return (layer+1)%4 == 0 or layer == case.params['layers']-1
 
 
-def mxfp4_matrix(seed, name, rows, cols, device, *, row_range=None, col_range=None, fan_in=None):
+def mxfp4_matrix(seed, name, rows, cols, device, *, row_range=None, col_range=None):
     r0,r1 = row_range or (0,rows)
     c0,c1 = col_range or (0,cols)
     if c0%32 or c1%32:
@@ -46,7 +46,7 @@ def mxfp4_matrix(seed, name, rows, cols, device, *, row_range=None, col_range=No
     scales = torch.empty((r1-r0,(c1-c0)//32),device=device,dtype=torch.uint8)
     for start in range(r0,r1,128):
         end = min(start+128,r1)
-        raw = matrix(seed,name,rows,cols,fan_in or cols,device,row_range=(start,end),col_range=(c0,c1))
+        raw = matrix(seed,name,rows,cols,cols,device,row_range=(start,end),col_range=(c0,c1))
         packed,scale = pack_mxfp4(raw)
         blocks[start-r0:end-r0].copy_(packed)
         scales[start-r0:end-r0].copy_(scale)

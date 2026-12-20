@@ -9,11 +9,12 @@ from dataclasses import replace
 import torch
 
 from ..cases import select_cases
-from ..harness.correctness import _near_greedy
+from ..harness.correctness import _compare, _near_greedy
 from ..tasks import distributed, frontier, glm53, gptoss, kimi, moe
 from ..tasks.common import random_embedding, random_weight, residual_fan_in, residual_gain
 from ..tasks.quantization import unpack_fp8_weight, unpack_mxfp4
 from ..tasks.oracle import fp32_reference
+from ..tasks.references.qwen3 import _rms
 from .distributed_probe import development as distributed_development
 from .test_frontier import development as frontier_development
 from .test_glm53 import development as glm53_development
@@ -182,12 +183,44 @@ class ConditionedInputTests(unittest.TestCase):
                    extra=kimi.ATTENTION_RESIDUAL_DIVISOR)
 
 
-# The full-model check needs the whole stack resident: about 60 GB for Qwen3 MoE.
+def embedding_only(case, values, expected):
+    """A wrong step: logits from the embedding row alone, skipping every layer."""
+    cfg = moe.config(case)
+    x = values["embed"][int(values["token"])]
+    logits = (values["lm_head"] @ _rms(x, values["fnorm"], cfg.eps)).float()
+    return expected | {"logits": logits, "next_token": logits.argmax().to(torch.int64)}
+
+
+class WrongStepTests(unittest.TestCase):
+    """With conditioned weights the grading band rejects a step that skips the layers."""
+
+    def test_embedding_only_logits_fail(self):
+        # Full depth (48 layers) at tiny width: with the old fan-in weights this wrong step
+        # already passed on some seeds here, and on 8 of 8 at full width. The full-width
+        # check is in FullModelOracleBoundTests.
+        case = replace(tiny_moe(), params=tiny_moe().params | {"layers": 48})
+        for seed in range(1, 9):
+            with self.subTest(seed=seed), torch.no_grad():
+                values = moe.make_inputs(case, seed, "cpu")
+                expected = moe.reference(case, values)
+                exact = fp32_reference(moe, case, values)
+                _compare(expected, expected, case, "cpu", exact)  # the reference itself passes
+                with self.assertRaises(AssertionError):
+                    _compare(expected, embedding_only(case, values, expected), case, "cpu", exact)
+
+
+# The full-model check needs the whole stack resident: about 60 GB for Qwen3 MoE. It is
+# opt-in, so a plain test run never loads it onto a shared GPU outside the scheduler:
+#   MEGABENCH_FULL_GPU_TESTS=1 srun --gres=gpu:1 python -m unittest \
+#       megabench.tests.test_conditioning.FullModelOracleBoundTests
 FULL_MODEL_GPU_BYTES = 80 * 2 ** 30
 
 
+@unittest.skipUnless(os.environ.get("MEGABENCH_FULL_GPU_TESTS") == "1",
+                     "opt-in full-geometry GPU test: set MEGABENCH_FULL_GPU_TESTS=1 in a GPU job")
 class FullModelOracleBoundTests(unittest.TestCase):
-    """The full-depth BF16 reference stays near its FP32 oracle (issue #34)."""
+    """The full-depth BF16 reference stays near its FP32 oracle (issue #34), and
+    logits from the embedding alone fail the grading band."""
 
     def test_reference_is_within_ten_percent_of_the_oracle(self):
         if not torch.cuda.is_available():
@@ -207,6 +240,10 @@ class FullModelOracleBoundTests(unittest.TestCase):
                     token = int(expected["next_token"])
                     self.assertTrue(token == int(exact["next_token"]) or _near_greedy(
                         token, expected["logits"], exact["logits"], case))
+                    if module is moe:
+                        with self.assertRaises(AssertionError):
+                            _compare(expected, embedding_only(case, values, expected), case,
+                                     "cuda", exact)
                     del values, expected, exact
                     torch.cuda.empty_cache()
 
