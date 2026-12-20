@@ -17,6 +17,18 @@ from ..harness.correctness import _compare
 from ..sol import estimate_case
 from ..tasks import gemma
 from ..tasks.oracle import fp32_reference
+from ._reference_gpu import B200_REFERENCE
+
+
+
+# The prefill floor's binding resource assumes B200 bandwidth and tensor-core peaks.
+def setUpModule() -> None:
+    B200_REFERENCE.start()
+
+
+def tearDownModule() -> None:
+    B200_REFERENCE.stop()
+
 
 BASE = next(c for c in CASES if c.id == "quant-step-gemma3-4b-w8-b1-s128")
 # Six layers give five sliding-window layers and one global layer.
