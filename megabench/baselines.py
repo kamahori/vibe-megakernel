@@ -93,41 +93,6 @@ def _dense(case: Case, device) -> Step:
     return step
 
 
-def _moe(case: Case, device) -> Step:
-    from .tasks.moe import config
-
-    cfg = config(case)
-    qh, kvh, d = cfg.q_heads, cfg.kv_heads, cfg.head_dim
-    cos, sin = _rope_row(cfg, case.params["context"], device)
-
-    def step(t: Inputs) -> dict[str, torch.Tensor]:
-        x = _row(t["embed"], t["token"])
-        k_writes, v_writes = [], []
-        for layer in range(cfg.layers):
-            x, k, v = _qwen_attention_block(x, t, layer, cos, sin, cfg.eps, qh, kvh, d)
-            k_writes.append(k)
-            v_writes.append(v)
-            xn = _rms(x, t["ln2"][layer], cfg.eps)
-            router = t["wrt"][layer].float() @ xn.float()
-            top_v, top_i = torch.topk(router, cfg.topk)
-            probs = torch.softmax(top_v, dim=-1)
-            # Gather the selected experts by device index instead of reading
-            # each expert id on the host.
-            gate = t["wg"][layer].index_select(0, top_i) @ xn
-            up = t["wu"][layer].index_select(0, top_i) @ xn
-            hidden = F.silu(gate) * up
-            down = (t["wd"][layer].index_select(0, top_i) @ hidden.unsqueeze(-1)).squeeze(-1)
-            acc = torch.zeros_like(x, dtype=torch.float32)
-            for slot in range(cfg.topk):
-                acc = acc + down[slot].float() * probs[slot]
-            x = x + acc.to(x.dtype)
-        logits = (t["lm_head"] @ _rms(x, t["fnorm"], cfg.eps)).float()
-        return {"logits": logits, "next_token": logits.argmax().to(torch.int64),
-                "k_write": torch.stack(k_writes), "v_write": torch.stack(v_writes)}
-
-    return step
-
-
 _TRITON: dict[str, Callable] = {}
 
 
@@ -230,6 +195,273 @@ def _gemma_attention(key: int, q: torch.Tensor, k: torch.Tensor, v: torch.Tensor
 def _(key: int, q: torch.Tensor, k: torch.Tensor, v: torch.Tensor,
       kcache: torch.Tensor, vcache: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
     return torch.empty_like(q), q.new_empty(q.shape[:2], dtype=torch.float32)
+
+
+def _paged_decode_attention(lengths: tuple[int, ...], context: int, qh: int, kvh: int, d: int,
+                            scale: float, device, pdl: bool = False) -> int:
+    """Register FlashInfer batch decode over each sequence's visible cache positions.
+
+    One page per sequence (its padded cache row of width ``context``), planned once from
+    the case's KV lengths as a serving engine plans a batch. The query sits after the
+    last cached position; ``_merge_own_key`` adds its own new key. Returns the key for
+    ``megabench::gemma_attention``, which yields the output and its base-2 LSE.
+    """
+    import flashinfer
+
+    rows = len(lengths)
+    shape = (rows, context, kvh, d)
+    wrapper = flashinfer.BatchDecodeWithPagedKVCacheWrapper(
+        torch.empty(128 << 20, dtype=torch.uint8, device=device), "NHD",
+        use_cuda_graph=True, use_tensor_cores=True,
+        paged_kv_indptr_buffer=torch.arange(rows + 1, dtype=torch.int32, device=device),
+        paged_kv_indices_buffer=torch.arange(rows, dtype=torch.int32, device=device),
+        paged_kv_last_page_len_buffer=torch.tensor(lengths, dtype=torch.int32, device=device))
+    wrapper.plan(torch.arange(rows + 1, dtype=torch.int32, device=device),
+                 torch.arange(rows, dtype=torch.int32, device=device),
+                 torch.tensor(lengths, dtype=torch.int32, device=device),
+                 qh, kvh, d, context, q_data_type=torch.bfloat16,
+                 kv_data_type=torch.bfloat16, sm_scale=scale)
+
+    def run(q, k, v, kcache, vcache):
+        return wrapper.run(q, (kcache.view(shape), vcache.view(shape)), return_lse=True,
+                           enable_pdl=pdl)
+
+    key = len(_ATTENTION)
+    _ATTENTION[key] = run
+    return key
+
+
+def _merge_own_key(out: torch.Tensor, lse: torch.Tensor, q: torch.Tensor, k: torch.Tensor,
+                   v: torch.Tensor, scale: float) -> torch.Tensor:
+    """Add the decode query's own new key to attention over the cache.
+
+    ``out`` [rows, qh, d] and its base-2 log-sum-exp ``lse`` [rows, qh] cover the cached
+    keys (FlashInfer's convention); ``k``/``v`` [rows, kvh, d] are the new key and value.
+    """
+    rows, qh, d = q.shape
+    kvh = k.shape[1]
+    own = (q.float().view(rows, kvh, qh // kvh, d) * k.float()[:, :, None]).sum(-1)
+    own = own.view(rows, qh) * (scale * math.log2(math.e))
+    top = torch.maximum(lse, own)
+    old, new = torch.exp2(lse - top), torch.exp2(own - top)
+    value = v.float().repeat_interleave(qh // kvh, dim=1)
+    merged = (out.float() * old[..., None] + value * new[..., None]) / (old + new)[..., None]
+    return merged.to(q.dtype)
+
+
+# Expert weights repacked for FlashInfer's CUTLASS MoE ([up; gate] per expert), made once
+# per weight tensor as a serving engine stores them, and reused by later calls. A serving
+# engine holds only the packed copy; here the inputs keep the unpacked weights too, so the
+# packed copy costs about two-thirds of the expert weights again. The key is an address,
+# which a later tensor can reuse, so the cache lives only as long as one set of inputs:
+# ``timing_baselines`` (and ``compare_baselines``) clear it when they finish.
+_PACKED: dict[tuple, torch.Tensor] = {}
+
+
+@torch.library.custom_op("megabench::cutlass_moe", mutates_args=())
+def _cutlass_moe(x: torch.Tensor, ids: torch.Tensor, scales: torch.Tensor, wg: torch.Tensor,
+                 wu: torch.Tensor, wd: torch.Tensor, pdl: bool) -> torch.Tensor:
+    """FlashInfer CUTLASS fused MoE: ``sum_k scales[:, k] * expert_{ids[:, k]}(x)``."""
+    from flashinfer.fused_moe import cutlass_fused_moe
+
+    key = (wg.data_ptr(), wu.data_ptr(), tuple(wg.shape))
+    if key not in _PACKED:
+        _PACKED[key] = torch.cat((wu, wg), dim=1).contiguous()
+    out = torch.empty_like(x)
+    cutlass_fused_moe(x, ids.to(torch.int32), scales, _PACKED[key], wd, x.dtype,
+                      output=out, quant_scales=None, enable_pdl=pdl,
+                      tune_max_num_tokens=max(16, x.shape[0]))
+    return out
+
+
+@_cutlass_moe.register_fake
+def _(x, ids, scales, wg, wu, wd, pdl):
+    return torch.empty_like(x)
+
+
+def _grouped_experts(xn: torch.Tensor, ids: torch.Tensor, scales: torch.Tensor,
+                     wg: torch.Tensor, wu: torch.Tensor, wd: torch.Tensor) -> torch.Tensor:
+    """Routed experts as three grouped GEMMs over the token-expert pairs sorted by expert.
+
+    Group sizes stay on the device (``searchsorted`` of the sorted expert ids), so the
+    step is capture-safe; experts no token picked are empty groups and read nothing.
+    Each token's expert outputs are added in FP32 in expert-id order (``index_add_``),
+    not in the reference's slot order (top-1 first); the difference is within tolerance.
+    The fused CUTLASS path (``_cutlass_moe``) adds them in the library's own order.
+    """
+    rows, k = ids.shape
+    flat = ids.reshape(-1)
+    order = torch.argsort(flat, stable=True)
+    offs = torch.searchsorted(flat[order], torch.arange(wg.shape[0], device=flat.device),
+                              right=True).to(torch.int32)
+    token = order // k
+    xs = xn.index_select(0, token)
+    gate = torch._grouped_mm(xs, wg.transpose(1, 2), offs=offs)
+    up = torch._grouped_mm(xs, wu.transpose(1, 2), offs=offs)
+    down = torch._grouped_mm(F.silu(gate) * up, wd.transpose(1, 2), offs=offs)
+    weighted = down.float() * scales.reshape(-1)[order, None]
+    return torch.zeros(rows, xn.shape[1], device=xn.device,
+                       dtype=torch.float32).index_add_(0, token, weighted)
+
+
+def _gathered_experts(xn, ids, scales, wg, wu, wd) -> torch.Tensor:
+    """Each token's experts by device index (copies the chosen weights): CPU fallback."""
+    rows, k = ids.shape
+    flat = ids.reshape(-1)
+    xs = xn.repeat_interleave(k, dim=0)[:, :, None]
+    gate = (wg.index_select(0, flat) @ xs)[..., 0]
+    up = (wu.index_select(0, flat) @ xs)[..., 0]
+    down = (wd.index_select(0, flat) @ (F.silu(gate) * up)[:, :, None])[..., 0]
+    down = down.float().view(rows, k, -1) * scales[..., None]
+    acc = torch.zeros_like(down[:, 0])
+    for slot in range(k):  # slot order, as the reference adds them
+        acc = acc + down[:, slot]
+    return acc
+
+
+MOE_EXPERTS = ("grouped", "cutlass", "gathered")
+
+
+def _moe_one_token(case: Case, device, batched: bool) -> Step:
+    """Qwen3 MoE decode of one token: ``main``'s batch-one library step.
+
+    The selected experts' weights are gathered by device index and the attention reads
+    the whole cache; torch.compile fuses the step. At one row this is faster on B200 than
+    the batched path (b1-s128, compiled + graph: 3.4 ms vs 4.9-5.5 ms) and needs no
+    FlashInfer. A batched-layout input with one sequence (a b1 regime) uses it as well.
+    """
+    from .tasks.moe import config
+
+    cfg = config(case)
+    qh, kvh, d = cfg.q_heads, cfg.kv_heads, cfg.head_dim
+    context = case.params["context"]
+    if batched and tuple(case.contexts or (context,)) != (context,):
+        raise ValueError("the one-token step needs the sequence to fill its cache row")
+    cos, sin = _rope_row(cfg, context, device)
+
+    def step(t: Inputs) -> dict[str, torch.Tensor]:
+        if batched:  # token [1], caches [L, 1, S, KVH, D]
+            t = t | {"token": t["token"].reshape(()), "kcache": t["kcache"][:, 0],
+                     "vcache": t["vcache"][:, 0]}
+        x = _row(t["embed"], t["token"])
+        k_writes, v_writes = [], []
+        for layer in range(cfg.layers):
+            x, k, v = _qwen_attention_block(x, t, layer, cos, sin, cfg.eps, qh, kvh, d)
+            k_writes.append(k)
+            v_writes.append(v)
+            xn = _rms(x, t["ln2"][layer], cfg.eps)
+            router = t["wrt"][layer].float() @ xn.float()
+            top_v, top_i = torch.topk(router, cfg.topk)
+            probs = torch.softmax(top_v, dim=-1)
+            # Gather the selected experts by device index instead of reading
+            # each expert id on the host.
+            gate = t["wg"][layer].index_select(0, top_i) @ xn
+            up = t["wu"][layer].index_select(0, top_i) @ xn
+            hidden = F.silu(gate) * up
+            down = (t["wd"][layer].index_select(0, top_i) @ hidden.unsqueeze(-1)).squeeze(-1)
+            acc = torch.zeros_like(x, dtype=torch.float32)
+            for slot in range(cfg.topk):
+                acc = acc + down[slot].float() * probs[slot]
+            x = x + acc.to(x.dtype)
+        logits = (t["lm_head"] @ _rms(x, t["fnorm"], cfg.eps)).float()
+        k_write, v_write = torch.stack(k_writes), torch.stack(v_writes)
+        if batched:
+            logits, k_write, v_write = logits[None], k_write[:, None], v_write[:, None]
+        return {"logits": logits, "next_token": logits.argmax(-1).to(torch.int64),
+                "k_write": k_write, "v_write": v_write}
+
+    return step
+
+
+def _moe(case: Case, device, experts: str | None = None, pdl: bool = False,
+         one_token: bool | None = None) -> Step:
+    """Qwen3 MoE decode for batch one or a ragged batch.
+
+    One sequence uses ``_moe_one_token`` (``one_token``, default: when there is one row),
+    so ``experts`` and ``pdl`` apply to batches. On CUDA the attention is FlashInfer batch decode over the visible cache positions
+    (planned once from the case's KV lengths, as a serving engine plans a batch), and
+    the routed experts run as grouped GEMMs (``experts="grouped"``, torch's CUTLASS
+    grouped GEMM) or as FlashInfer's fused CUTLASS MoE (``"cutlass"``). Both are opaque
+    to torch.compile, which fuses the norms, RoPE, routing and residuals around them.
+    ``pdl`` turns on programmatic dependent launch in the FlashInfer kernels; the
+    Inductor kernels follow ``torch._inductor.config.triton.enable_pdl``.
+    """
+    from .tasks.moe import _batched, config
+    from .tasks.references.qwen3 import rope_tables
+
+    cfg = config(case)
+    p = case.params
+    qh, kvh, d, layers = cfg.q_heads, cfg.kv_heads, cfg.head_dim, cfg.layers
+    batched = _batched(case)
+    context = p["context"]
+    lengths = (case.contexts or (context,) * p["batch"]) if batched else (context,)
+    rows = len(lengths)
+    if one_token if one_token is not None else rows == 1:
+        if rows != 1:
+            raise ValueError("one_token needs one sequence")
+        return _moe_one_token(case, device, batched)
+    cuda = torch.device(device).type == "cuda"
+    experts = experts or ("grouped" if cuda else "gathered")
+    if experts not in MOE_EXPERTS or (experts != "gathered" and not cuda):
+        raise ValueError(f"experts={experts!r} on {device}")
+    cos_table, sin_table = rope_tables(cfg, device)
+    lens = torch.tensor(lengths, device=device)
+    cos = cos_table[lens][:, None].to(torch.bfloat16)  # [rows, 1, d]
+    sin = sin_table[lens][:, None].to(torch.bfloat16)
+    scale = d ** -0.5
+    key = _paged_decode_attention(lengths, context, qh, kvh, d, scale, device, pdl) \
+        if cuda else None
+
+    def rotate(x: torch.Tensor) -> torch.Tensor:
+        return x * cos + _rot_half(x) * sin
+
+    def masked_attention(t, layer, q, k, v):
+        # Off CUDA: the plain masked attention of the grading reference.
+        caches = t["kcache"][layer].view(rows, context, kvh, d), \
+            t["vcache"][layer].view(rows, context, kvh, d)
+        outs = []
+        for b, n in enumerate(lengths):
+            keys = torch.cat((caches[0][b, :n], k[b:b + 1]), 0)
+            values = torch.cat((caches[1][b, :n], v[b:b + 1]), 0)
+            outs.append(attention(q[b], keys, values))
+        return torch.stack(outs)
+
+    def step(t: Inputs) -> dict[str, torch.Tensor]:
+        x = t["embed"].index_select(0, t["token"].reshape(-1))
+        k_writes, v_writes = [], []
+        for layer in range(layers):
+            xn = _rms(x, t["ln1"][layer], cfg.eps)
+            q = _rms((xn @ t["wq"][layer].T).view(rows, qh, d), t["qn"][layer], cfg.eps)
+            k = _rms((xn @ t["wk"][layer].T).view(rows, kvh, d), t["kn"][layer], cfg.eps)
+            v = (xn @ t["wv"][layer].T).view(rows, kvh, d)
+            q, k = rotate(q), rotate(k)
+            k_writes.append(k)
+            v_writes.append(v)
+            if cuda:
+                o, lse = _gemma_attention(key, q, k, v, t["kcache"][layer], t["vcache"][layer])
+                o = _merge_own_key(o, lse, q, k, v, scale)
+            else:
+                o = masked_attention(t, layer, q, k, v)
+            x = x + o.reshape(rows, qh * d) @ t["wo"][layer].T
+            xn = _rms(x, t["ln2"][layer], cfg.eps)
+            router = xn.float() @ t["wrt"][layer].float().T
+            top_v, ids = torch.topk(router, cfg.topk, dim=-1)
+            gates = torch.softmax(top_v, dim=-1)
+            weights = t["wg"][layer], t["wu"][layer], t["wd"][layer]
+            if experts == "cutlass":
+                x = x + _cutlass_moe(xn, ids, gates, *weights, pdl)
+            elif experts == "grouped":
+                x = x + _grouped_experts(xn, ids, gates, *weights).to(x.dtype)
+            else:
+                x = x + _gathered_experts(xn, ids, gates, *weights).to(x.dtype)
+        logits = (_rms(x, t["fnorm"], cfg.eps) @ t["lm_head"].T).float()
+        k_write, v_write = torch.stack(k_writes), torch.stack(v_writes)
+        if not batched:
+            logits, k_write, v_write = logits[0], k_write[:, 0], v_write[:, 0]
+        return {"logits": logits, "next_token": logits.argmax(-1).to(torch.int64),
+                "k_write": k_write.contiguous(), "v_write": v_write.contiguous()}
+
+    return step
 
 
 def _gemma(case: Case, device) -> Step:
@@ -470,11 +702,14 @@ _BUILDERS = {"dense_step": _dense, "moe_step": _moe, "quant_step": _gemma,
              "spec_target_step": _eagle3}
 
 
-def build(case: Case, device) -> Step:
-    """Return a capture-safe eager step for one ready P0 case."""
+def build(case: Case, device, **options) -> Step:
+    """Return a capture-safe eager step for one ready P0 case.
+
+    ``options`` go to the family's builder (the MoE step takes ``experts`` and ``pdl``).
+    """
     if case.family not in _BUILDERS:
         raise NotImplementedError(f"no capture-safe baseline for {case.family}")
-    return _BUILDERS[case.family](case, device)
+    return _BUILDERS[case.family](case, device, **options)
 
 
 def _capture(fn: Step, inputs: Inputs, device) -> tuple[Step, dict]:
@@ -499,24 +734,35 @@ def _capture(fn: Step, inputs: Inputs, device) -> tuple[Step, dict]:
 
 def timing_baselines(case: Case, inputs: Inputs, device: str, warmup: int,
                      reps: int, *, expected: dict, exact: dict,
-                     variants: tuple[str, ...] | None = None) -> dict:
+                     variants: tuple[str, ...] | None = None,
+                     options: dict | None = None) -> dict:
     """Time capture-safe eager, graph, compiled, and compiled+graph baselines.
 
     Each variant must pass the same comparison a candidate passes against
     ``expected`` (BF16 reference) and ``exact`` (FP32 oracle) on ``inputs``.
     A variant that fails to build, capture, compile, or match is reported
     with its error and excluded from ``best``. ``variants`` limits the run
-    to those names; None runs all four.
+    to those names; None runs all four. ``options`` go to ``build``.
     """
     result: dict = {"compile_mode": COMPILE_MODE, "torch": torch.__version__,
                     "variants": {}}
-    eager = build(case, device)
+    if options:
+        result["options"] = options
+    built: list[Step] = []
     compiled_fn: list[Step] = []
+
+    def eager() -> Step:
+        # Built on first use inside each variant's try: a builder error (a missing
+        # FlashInfer, an unknown option) marks the variants unavailable instead of
+        # failing the evaluation of the candidate.
+        if not built:
+            built.append(build(case, device, **(options or {})))
+        return built[0]
 
     def compiled() -> Step:
         # One compile serves both the plain and the graph-replayed variant.
         if not compiled_fn:
-            compiled_fn.append(torch.compile(eager, mode=COMPILE_MODE,
+            compiled_fn.append(torch.compile(eager(), mode=COMPILE_MODE,
                                              fullgraph=True, dynamic=False))
         return compiled_fn[0]
 
@@ -538,8 +784,8 @@ def timing_baselines(case: Case, inputs: Inputs, device: str, warmup: int,
             return fn, (time.perf_counter() - start) * 1000
         return setup
 
-    plans["capture_safe_eager"] = plain(lambda: eager)
-    plans["capture_safe_graph"] = graphed(lambda: eager)
+    plans["capture_safe_eager"] = plain(eager)
+    plans["capture_safe_graph"] = graphed(eager)
     plans["torch_compile"] = plain(compiled)
     plans["torch_compile_graph"] = graphed(compiled)
     if variants is not None:
@@ -559,8 +805,14 @@ def timing_baselines(case: Case, inputs: Inputs, device: str, warmup: int,
         except Exception as exc:  # report and continue with other variants
             entry["unavailable"] = f"{type(exc).__name__}: {str(exc)[:2000]}"
         result["variants"][name] = entry
+    _PACKED.clear()
     if best_name is not None:
         result["best"] = {"variant": best_name, "cuda_event_p50_ms": best_ms}
+    else:
+        # No library time counts toward the score; say why next to the variants.
+        result["unavailable"] = next(
+            (entry["unavailable"] for entry in result["variants"].values()
+             if "unavailable" in entry), "no variant ran")
     return result
 
 
