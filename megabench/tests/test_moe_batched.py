@@ -83,6 +83,21 @@ class BatchedMoeTests(unittest.TestCase):
         self.assertEqual(parts["old_kv_cache_reads"], 2 * 48 * 1600 * 4 * 128 * 2)
         self.assertGreater(four["hbm_floor_ms"], one["hbm_floor_ms"])
 
+    def test_one_sequence_uses_the_one_token_step(self) -> None:
+        # Batch one, unbatched and as a one-sequence regime (batched layout), matches the
+        # reference through the one-token step; one_token=False takes the batched path.
+        for case in (tiny(1), tiny(1, (12,))):
+            case = replace(case, atol=0.03, rtol=0.03, bf16_rtol=0.03)
+            values = moe.make_inputs(case, seed=6, device="cpu")
+            with torch.inference_mode():
+                expected = moe.reference(case, values)
+                for one_token in (None, False):
+                    with self.subTest(contexts=case.contexts, one_token=one_token):
+                        step = build(case, "cpu", one_token=one_token)
+                        _compare(expected, step(values), case, "cpu", expected)
+        with self.assertRaises(ValueError):
+            build(tiny(3, (12, 5, 9)), "cpu", one_token=True)
+
 
 class MergeOwnKeyTests(unittest.TestCase):
     def test_merge_matches_attention_over_cache_and_new_key(self) -> None:
@@ -154,8 +169,9 @@ class GpuBaselineTests(unittest.TestCase):
         with torch.inference_mode():
             values = moe.make_inputs(case, seed=4, device="cuda")
             expected = moe.reference(case, values)
-            _compare(expected, build(case, "cuda", experts="cutlass")(values), case, "cuda",
-                     expected)
+            for one_token in (None, False):  # the one-token step, then fused CUTLASS
+                _compare(expected, build(case, "cuda", experts="cutlass",
+                                         one_token=one_token)(values), case, "cuda", expected)
         baselines._PACKED.clear()
 
 

@@ -3,7 +3,8 @@
 For each shape (a case, or one regime of it) this builds one set of inputs, then times
 every candidate submission and every baseline configuration on them. Baselines are the
 capture-safe steps of ``megabench.baselines`` with builder options (for the MoE step:
-``experts`` = grouped | cutlass, ``pdl``), in a CUDA graph, plain or through
+``experts`` = grouped | cutlass, ``pdl``, ``one_token`` = 0 to time the batched path
+at one sequence), in a CUDA graph, plain or through
 torch.compile (Inductor PDL follows the option). Each output is checked like a candidate
 against the BF16 reference and the FP32 oracle before it is timed. With ``--profile``,
 the fastest baseline's kernels are grouped by kind from one profiled replay.
@@ -47,7 +48,7 @@ def _option(text: str) -> dict:
     out = {}
     for item in filter(None, text.split(",")):
         name, value = item.split("=", 1)
-        out[name] = bool(int(value)) if name == "pdl" else value
+        out[name] = bool(int(value)) if name in ("pdl", "one_token") else value
     return out
 
 

@@ -322,10 +322,63 @@ def _gathered_experts(xn, ids, scales, wg, wu, wd) -> torch.Tensor:
 MOE_EXPERTS = ("grouped", "cutlass", "gathered")
 
 
-def _moe(case: Case, device, experts: str | None = None, pdl: bool = False) -> Step:
+def _moe_one_token(case: Case, device, batched: bool) -> Step:
+    """Qwen3 MoE decode of one token: ``main``'s batch-one library step.
+
+    The selected experts' weights are gathered by device index and the attention reads
+    the whole cache; torch.compile fuses the step. At one row this is faster on B200 than
+    the batched path (b1-s128, compiled + graph: 3.4 ms vs 4.9-5.5 ms) and needs no
+    FlashInfer. A batched-layout input with one sequence (a b1 regime) uses it as well.
+    """
+    from .tasks.moe import config
+
+    cfg = config(case)
+    qh, kvh, d = cfg.q_heads, cfg.kv_heads, cfg.head_dim
+    context = case.params["context"]
+    if batched and tuple(case.contexts or (context,)) != (context,):
+        raise ValueError("the one-token step needs the sequence to fill its cache row")
+    cos, sin = _rope_row(cfg, context, device)
+
+    def step(t: Inputs) -> dict[str, torch.Tensor]:
+        if batched:  # token [1], caches [L, 1, S, KVH, D]
+            t = t | {"token": t["token"].reshape(()), "kcache": t["kcache"][:, 0],
+                     "vcache": t["vcache"][:, 0]}
+        x = _row(t["embed"], t["token"])
+        k_writes, v_writes = [], []
+        for layer in range(cfg.layers):
+            x, k, v = _qwen_attention_block(x, t, layer, cos, sin, cfg.eps, qh, kvh, d)
+            k_writes.append(k)
+            v_writes.append(v)
+            xn = _rms(x, t["ln2"][layer], cfg.eps)
+            router = t["wrt"][layer].float() @ xn.float()
+            top_v, top_i = torch.topk(router, cfg.topk)
+            probs = torch.softmax(top_v, dim=-1)
+            # Gather the selected experts by device index instead of reading
+            # each expert id on the host.
+            gate = t["wg"][layer].index_select(0, top_i) @ xn
+            up = t["wu"][layer].index_select(0, top_i) @ xn
+            hidden = F.silu(gate) * up
+            down = (t["wd"][layer].index_select(0, top_i) @ hidden.unsqueeze(-1)).squeeze(-1)
+            acc = torch.zeros_like(x, dtype=torch.float32)
+            for slot in range(cfg.topk):
+                acc = acc + down[slot].float() * probs[slot]
+            x = x + acc.to(x.dtype)
+        logits = (t["lm_head"] @ _rms(x, t["fnorm"], cfg.eps)).float()
+        k_write, v_write = torch.stack(k_writes), torch.stack(v_writes)
+        if batched:
+            logits, k_write, v_write = logits[None], k_write[:, None], v_write[:, None]
+        return {"logits": logits, "next_token": logits.argmax(-1).to(torch.int64),
+                "k_write": k_write, "v_write": v_write}
+
+    return step
+
+
+def _moe(case: Case, device, experts: str | None = None, pdl: bool = False,
+         one_token: bool | None = None) -> Step:
     """Qwen3 MoE decode for batch one or a ragged batch.
 
-    On CUDA the attention is FlashInfer batch decode over the visible cache positions
+    One sequence uses ``_moe_one_token`` (``one_token``, default: when there is one row),
+    so ``experts`` and ``pdl`` apply to batches. On CUDA the attention is FlashInfer batch decode over the visible cache positions
     (planned once from the case's KV lengths, as a serving engine plans a batch), and
     the routed experts run as grouped GEMMs (``experts="grouped"``, torch's CUTLASS
     grouped GEMM) or as FlashInfer's fused CUTLASS MoE (``"cutlass"``). Both are opaque
@@ -343,6 +396,10 @@ def _moe(case: Case, device, experts: str | None = None, pdl: bool = False) -> S
     context = p["context"]
     lengths = (case.contexts or (context,) * p["batch"]) if batched else (context,)
     rows = len(lengths)
+    if one_token if one_token is not None else rows == 1:
+        if rows != 1:
+            raise ValueError("one_token needs one sequence")
+        return _moe_one_token(case, device, batched)
     cuda = torch.device(device).type == "cuda"
     experts = experts or ("grouped" if cuda else "gathered")
     if experts not in MOE_EXPERTS or (experts != "gathered" and not cuda):
